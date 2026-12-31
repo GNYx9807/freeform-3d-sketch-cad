@@ -1,0 +1,61 @@
+# Freeform 3D Sketch CAD
+
+A **zero-API, zero-server** browser-based 3D CAD studio that turns rough freeform 3D sketches directly into clean, watertight, millimeter-scale solids ready for 3D printing. Built with **Vite**, **Vanilla ES Modules**, **Three.js**, and **`three-bvh-csg`**. Installable as an offline **PWA** on tablets and desktop browsers (`base: './'` static build).
+
+## Key Features
+
+### Tablet-First Input & Smart Workplanes
+- **Stylus vs Touch Separation:** On tablets, `pointerType === 'pen'` draws immediately without changing modes, while `touch` orbits (1 finger) and zooms/pans (2 fingers). Toggle **`Finger`** for touch-only drawing.
+- **Desktop Controls:** Left-drag draws in Sketch mode; right-drag (or `Space` + drag) orbits; scroll wheel zooms.
+- **3 Smart Workplanes:**
+  - **Auto-Plane:** Tracks the dominant camera axis (`XZ`, `XY`, `YZ`) with a 10 mm grid (lock manually from the top bar).
+  - **Draw-on-Surface:** Starting a stroke on an existing solid face locks onto its plane and world normal.
+  - **Depth Offset:** Slide the active workplane along its normal in millimeters (`−10 mm` / `+10 mm` steps + slider).
+
+### Instant Auto-Clean Sketch Engine
+When you lift the pen or mouse (`pointerup`), rough strokes are classified and cleaned mathematically:
+- **Line:** Straightens open strokes and snaps angles to `0° / 45° / 90°`.
+- **Circle:** Algebraic Kåsa least-squares circle fit with exact center and radius.
+- **Rectangle / Rounded Box:** Oriented Bounding Box (OBB) alignment with editable corner radius.
+- **Freeform Curve:** Chaikin corner-cutting smoothing + uniform resampling.
+- Every sketch stays selectable in the scene with **`Clean ↔ Raw`** toggle, **`Snap Strength`** slider, and editable mm dimensions.
+
+### Watertight 3D Modeling & Print Ergonomics
+All generated solids maintain millimeter scale and outward-facing watertight topology (`openEdges === 0`, `nonManifoldEdges === 0`):
+- **Push / Pull (`E`):** Drag the 3D arrow handle on a closed sketch to extrude (with optional bevel) or cut directly into an existing solid (`New` / `Union` / `Cut`).
+- **Tube / Sweep (`T`):** Converts open or closed 3D curves into watertight circular or square tubes with Bishop frames.
+- **Loft (`L`):** Resamples and aligns 2+ closed sketches into a smooth capped watertight body.
+- **Mirror (`X / Y / Z`):** Live mirror planes with optional Boolean merge.
+- **Shell / Hollow:** Hollows any selected solid with configurable wall thickness (`mm`) and open face (`Top`, `Bottom`, `Front`, `Back`, `Left`, `Right`, or closed `None`).
+- **Lay Flat (`F`) & Drop to Bed:** Click any face to rotate it flat onto `Y = 0`; multi-select solids to align centers on `X / Y / Z`.
+- **Live Measure Tool (`M`):** Click 2 points (with 3 mm vertex snap) to display distance and `ΔX · ΔY · ΔZ` in mm.
+- **Shading & Print Analysis:** `CAD Shaded`, `Matte Clay`, `Wireframe`, and **`Overhang Check`** (>45° downward surfaces highlighted in red), plus real-time bounding box, triangle count, volume (`cm³`), PLA weight (`1.24 g/cm³`), and Watertight status.
+- **Export & Save:** Binary **`.STL`**, multi-part **`.3MF`** (zero-dependency ZIP/XML, Z-up, Bambu Studio / PrusaSlicer compatible), **`.GLB`**, and **`.json`** project save/load with 30-step Undo/Redo.
+
+### Starter Templates
+- **Blank Canvas**
+- **Loft Vase Profiles** — 3 stacked circular profiles lofted into a watertight vase
+- **Bracket with Cutout** — Rounded plate with a Boolean-subtracted through-hole and top boss sketch
+- **3D Tube Handle** — Arched curve swept into an 11 mm watertight handle
+
+## Optional AI Cleanup Bridge (No API Keys Required)
+
+The app runs 100% standalone without any AI service. When you want AI-assisted cleanup from rough sketches:
+1. **Serverless JSON (works everywhere, including static hosting):**
+   - Click **`AI`** in the top bar → **`Copy 3D Context Prompt`**.
+   - Paste the prompt into any AI chat, then paste the returned JSON back and click **`Paste & Apply AI JSON`**.
+   - Rough sketches remain visible as translucent **Ghost Sketches** for comparison.
+2. **Optional Local MCP Bridge (4-view PNG snapshot + live editing):**
+   - See [mcp/README.md](./mcp/README.md) for `npm run mcp` and `mcpServers` configuration.
+   - Connect on `localhost` via `?mcp=1` or clicking the **`MCP: Offline`** badge. Remote/static deployments stay silently offline with zero console errors.
+
+## Quickstart
+
+```bash
+npm install
+npm run dev      # Start local dev server
+npm test         # Run unit tests (autoClean, watertightness, CSG, Shell, Lay Flat, .3MF, AI/MCP)
+npm run build    # Build static bundle into dist/ (base: './')
+npm run preview  # Preview production bundle locally
+npm run mcp      # Optional local MCP bridge (ws://127.0.0.1:4318)
+```

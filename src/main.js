@@ -1,0 +1,956 @@
+import './styles.css';
+import * as THREE from 'three';
+import { AppState, nextId, syncIdCounter, deserializePlane, deserializeGeometry } from './core/state.js';
+import { autoCleanSketch, generatePointsFromParams, ensureCCW } from './sketch/autoClean.js';
+import { createExtrudeGeometry } from './geometry/extrude.js';
+import { createTubeGeometry } from './geometry/tube.js';
+import { createLoftGeometry } from './geometry/loft.js';
+import { performBoolean } from './geometry/boolean.js';
+import { createMirroredGeometry, getActiveMirrorCombos } from './geometry/mirror.js';
+import { analyzeManifold, plane2DTo3D } from './geometry/manifold.js';
+import { createShellGeometry } from './geometry/shell.js';
+import { applyLayFlatToSolid, dropSolidToBed, alignSolids } from './geometry/layFlat.js';
+import { buildBinarySTL, exportGLB, downloadArrayBuffer } from './geometry/export.js';
+import { build3MF } from './geometry/export3mf.js';
+import { buildAIContextPrompt } from './ai/designSchema.js';
+import { reconstructDesign } from './ai/reconstructor.js';
+import { McpBridgeClient } from './bridge/mcpClient.js';
+import { SceneManager } from './scene/SceneManager.js';
+import { InputRouter } from './interaction/inputRouter.js';
+import { loadTemplateData } from './scene/templates.js';
+import { UIController } from './ui/UIController.js';
+
+class SketchCADApp {
+  constructor() {
+    this.state = new AppState();
+    const canvas = document.getElementById('viewport');
+
+    this.ui = new UIController(this);
+    this.sceneMgr = new SceneManager(canvas, {
+      onWorkplaneChange: (label) => {
+        if (!this.sceneMgr) return;
+        this.ui.syncHeader(this.state, label, Boolean(this.sceneMgr.workplane.surfaceLock));
+      },
+      onPushPullCommit: (sketch, height) => this.extrudeSketch(sketch, height, 0, this.state.pushPullOp),
+      onTransformChange: () => this.syncFromTransformGizmo(),
+      onTransformCommit: () => {
+        this.state.pushHistory();
+        this.refreshUI();
+      },
+    });
+
+    this.inputRouter = new InputRouter(canvas, this.sceneMgr.camera, this.sceneMgr.controls, this.sceneMgr.workplane, {
+      getState: () => this.state,
+      getSolidMeshes: () => this.sceneMgr.getVisibleSolidMeshes(),
+      onHandlePointerDown: (ndc) => this.sceneMgr.pushPull.onPointerDown(ndc),
+      onHandlePointerMove: (ndc) => this.sceneMgr.pushPull.onPointerMove(ndc),
+      onHandlePointerUp: () => this.sceneMgr.pushPull.onPointerUp(),
+      onSurfaceLockChange: (locked) => {
+        this.ui.syncHeader(this.state, this.sceneMgr.workplane.getActivePlane().label, locked);
+      },
+      onStrokeStart: (hitPt, plane) => {
+        this.sceneMgr.updateLiveStroke([this.sceneMgr.workplane.projectPointTo2D(hitPt, plane)], plane);
+      },
+      onStrokeUpdate: (pts2D, plane) => {
+        this.sceneMgr.updateLiveStroke(pts2D, plane);
+      },
+      onStrokeEnd: (rawPts2D, plane) => {
+        this.sceneMgr.clearLiveStroke();
+        this.createSketchFromStroke(rawPts2D, plane);
+      },
+      onStrokeCancel: () => this.sceneMgr.clearLiveStroke(),
+      onClickSelect: (ndc, event) => {
+        if (this.state.tool === 'layflat') {
+          this.layFlatAtClick(ndc);
+          return;
+        }
+        if (this.state.tool === 'measure') {
+          this.measureAtClick(ndc);
+          return;
+        }
+        const hit = this.sceneMgr.pickObject(ndc);
+        if (hit) {
+          this.selectSingle(hit.id, event.shiftKey || event.metaKey || event.ctrlKey);
+        } else if (!event.shiftKey) {
+          this.state.selectedIds = [];
+          this.refreshUI();
+        }
+      },
+    });
+
+    this.bindKeyboardShortcuts();
+    this.registerServiceWorker();
+
+    // Load default rich starter template so user can explore immediately
+    this.loadTemplate('bracket', false);
+
+    // Collapse inspector drawer by default on narrow portrait phone/tablet screens
+    if (window.innerWidth <= 768) {
+      const drawer = document.getElementById('inspector-drawer');
+      const toggleBtn = document.getElementById('btn-toggle-inspector');
+      drawer?.classList.add('collapsed');
+      toggleBtn?.setAttribute('aria-pressed', 'false');
+    }
+
+    // Optional localhost-only MCP WebSocket bridge (silent offline on GitHub Pages)
+    this.mcpClient = new McpBridgeClient(this);
+  }
+
+  registerServiceWorker() {
+    if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+  }
+
+  bindKeyboardShortcuts() {
+    window.addEventListener('keydown', (e) => {
+      if (e.target.matches('input, select, textarea')) return;
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+
+      if (mod && key === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) this.redo();
+        else this.undo();
+        return;
+      }
+      if (key === 'delete' || key === 'backspace') {
+        if (this.state.selectedIds.length > 0) this.deleteSelected();
+        return;
+      }
+      if (key === 'v') this.setTool('select');
+      else if (key === 's') this.setTool('sketch');
+      else if (key === 'e') this.setTool('pushpull');
+      else if (key === 't') this.setTool('tube');
+      else if (key === 'l') this.setTool('loft');
+      else if (key === 'u') this.setTool('union');
+      else if (key === 'b') this.setTool('subtract');
+      else if (key === 'f') this.setTool('layflat');
+      else if (key === 'm') this.setTool('measure');
+      else if (key === 'escape') {
+        this.sceneMgr.measureTool.clear();
+        this.setTool('select');
+      }
+    });
+  }
+
+  createSketchFromStroke(rawPts2D, plane) {
+    const result = autoCleanSketch(rawPts2D, { snapStrength: 1.0 });
+    const labelMap = { line: 'Line', circle: 'Circle', rectangle: 'Rect', freeform: 'Curve' };
+    const sketch = {
+      id: nextId('sk'),
+      name: `${labelMap[result.type] || 'Sketch'} ${this.state.sketches.size + 1}`,
+      visible: true,
+      type: result.type,
+      closed: result.closed,
+      mode: 'clean',
+      snapStrength: 1.0,
+      confidence: result.confidence,
+      params: result.params,
+      plane: {
+        origin: plane.origin.clone(),
+        uAxis: plane.uAxis.clone(),
+        vAxis: plane.vAxis.clone(),
+        normal: plane.normal.clone(),
+        label: plane.label,
+      },
+      rawPoints: result.rawPoints,
+      cleanPoints: result.cleanPoints,
+      points: result.points,
+      tubeDiameter: 10,
+      tubeProfile: 'circular',
+    };
+
+    this.state.sketches.set(sketch.id, sketch);
+    this.state.selectedIds = [sketch.id];
+    this.state.pushHistory();
+    this.refreshUI();
+    this.ui.showToast(`Recognized ${result.type}${result.closed ? ' (closed)' : ' (open)'}`);
+  }
+
+  setSketchMode(id, mode) {
+    const sk = this.state.sketches.get(id);
+    if (!sk) return;
+    sk.mode = mode;
+    this.state.pushHistory();
+    this.refreshUI();
+  }
+
+  updateSketchSnapStrength(id, strength) {
+    const sk = this.state.sketches.get(id);
+    if (!sk) return;
+    sk.snapStrength = strength;
+    const cleaned = autoCleanSketch(sk.rawPoints, { snapStrength: strength, forceClosed: sk.closed });
+    sk.points = cleaned.points;
+    this.refreshSceneAndMetrics();
+  }
+
+  updateSketchParam(id, key, val) {
+    const sk = this.state.sketches.get(id);
+    if (!sk) return;
+    if (sk.type === 'line' && key === 'length') {
+      const s = sk.params.start;
+      const e = sk.params.end;
+      const ang = Math.atan2(e.y - s.y, e.x - s.x);
+      const cx = (s.x + e.x) * 0.5;
+      const cy = (s.y + e.y) * 0.5;
+      const half = val * 0.5;
+      sk.params.start = { x: cx - Math.cos(ang) * half, y: cy - Math.sin(ang) * half };
+      sk.params.end = { x: cx + Math.cos(ang) * half, y: cy + Math.sin(ang) * half };
+      sk.params.length = val;
+    } else {
+      sk.params[key] = val;
+    }
+    const pts = generatePointsFromParams(sk.type, sk.params, 64);
+    sk.cleanPoints = sk.closed ? ensureCCW(pts) : pts;
+    sk.points = sk.cleanPoints.map((p) => ({ x: p.x, y: p.y }));
+    sk.mode = 'clean';
+    this.state.pushHistory();
+    this.refreshUI();
+  }
+
+  addSolidWithMirror(name, kind, geometry, meta = {}) {
+    const combos = getActiveMirrorCombos(this.state.mirror);
+
+    if (combos.length > 0 && this.state.mirror.merge) {
+      let merged = geometry;
+      for (const c of combos) {
+        const mirrorGeo = createMirroredGeometry(geometry, c);
+        try {
+          const next = performBoolean(merged, null, mirrorGeo, null, 'union');
+          if (merged !== geometry) merged.dispose();
+          merged = next;
+        } finally {
+          mirrorGeo.dispose();
+        }
+      }
+      const solid = this.createSolidRecord(name, kind, merged, meta);
+      this.state.solids.set(solid.id, solid);
+      return solid;
+    }
+
+    const primary = this.createSolidRecord(name, kind, geometry, meta);
+    this.state.solids.set(primary.id, primary);
+
+    for (const c of combos) {
+      const mirrorGeo = createMirroredGeometry(geometry, c);
+      const axisLabel = [c.x ? 'X' : '', c.y ? 'Y' : '', c.z ? 'Z' : ''].join('');
+      const copy = this.createSolidRecord(`${name} [M:${axisLabel}]`, kind, mirrorGeo, meta);
+      this.state.solids.set(copy.id, copy);
+    }
+    return primary;
+  }
+
+  createSolidRecord(name, kind, geometry, meta = {}) {
+    return {
+      id: nextId('solid'),
+      name,
+      visible: true,
+      kind,
+      geometry,
+      meta,
+      position: new THREE.Vector3(0, 0, 0),
+      rotation: new THREE.Euler(0, 0, 0),
+      scale: new THREE.Vector3(1, 1, 1),
+    };
+  }
+
+  extrudeSketch(sketch, height, bevel = 0, requestedOp = 'new') {
+    if (!sketch || !sketch.closed) {
+      this.ui.showToast('Extrude requires a closed sketch.');
+      return;
+    }
+    try {
+      const pts = sketch.mode === 'raw' ? sketch.rawPoints : sketch.points;
+      const geo = createExtrudeGeometry(pts, sketch.plane, { height, bevel });
+
+      // Auto-subtract if pushing negatively into an existing solid
+      let op = requestedOp;
+      if (op === 'new' && height < 0 && this.state.solids.size > 0) {
+        op = 'subtract';
+      }
+
+      if ((op === 'union' || op === 'subtract') && this.state.solids.size > 0) {
+        const target = Array.from(this.state.solids.values()).find((s) => s.visible);
+        if (target) {
+          const matA = new THREE.Matrix4().compose(
+            target.position,
+            new THREE.Quaternion().setFromEuler(target.rotation),
+            target.scale
+          );
+          const resultGeo = performBoolean(target.geometry, matA, geo, null, op);
+          target.geometry.dispose();
+          target.geometry = resultGeo;
+          target.position.set(0, 0, 0);
+          target.rotation.set(0, 0, 0);
+          target.scale.set(1, 1, 1);
+          geo.dispose();
+          this.state.selectedIds = [target.id];
+          this.state.pushHistory();
+          this.refreshUI();
+          this.ui.showToast(`Applied Push/Pull ${op === 'subtract' ? 'Cut' : 'Union'} (${height} mm).`);
+          return;
+        }
+      }
+
+      const solid = this.addSolidWithMirror(`Extrude ${this.state.solids.size + 1}`, 'extrude', geo, { height, bevel });
+      this.state.selectedIds = [solid.id];
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Created watertight extrusion (${height} mm).`);
+    } catch (err) {
+      this.ui.showToast(`Extrude failed: ${err.message}`);
+    }
+  }
+
+  tubeSketch(sketch, diameter = 10, profile = 'circular') {
+    if (!sketch) {
+      this.ui.showToast('Select a sketch first to create a Tube.');
+      return;
+    }
+    try {
+      const pts2 = sketch.mode === 'raw' ? sketch.rawPoints : sketch.points;
+      const pts3 = pts2.map((p) => plane2DTo3D(p, sketch.plane));
+      const geo = createTubeGeometry(pts3, { diameter, profile, closed: sketch.closed, radialSegments: 24 });
+      const solid = this.addSolidWithMirror(`Tube ${this.state.solids.size + 1}`, 'tube', geo, { diameter, profile });
+      this.state.selectedIds = [solid.id];
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Created watertight ${profile} tube (Ø${diameter} mm).`);
+    } catch (err) {
+      this.ui.showToast(`Tube failed: ${err.message}`);
+    }
+  }
+
+  runLoft() {
+    const sketches = this.state.selectedIds
+      .map((id) => this.state.sketches.get(id))
+      .filter((sk) => sk && sk.closed);
+    if (sketches.length < 2) {
+      this.ui.showToast('Select 2 or more closed sketches to Loft.');
+      return;
+    }
+    try {
+      const profiles = sketches.map((sk) => ({
+        points2D: sk.mode === 'raw' ? sk.rawPoints : sk.points,
+        plane: sk.plane,
+      }));
+      const geo = createLoftGeometry(profiles, { samples: 48 });
+      const solid = this.addSolidWithMirror(`Loft ${this.state.solids.size + 1}`, 'loft', geo, { profiles: sketches.length });
+      this.state.selectedIds = [solid.id];
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Lofted ${sketches.length} profiles into watertight solid.`);
+    } catch (err) {
+      this.ui.showToast(`Loft failed: ${err.message}`);
+    }
+  }
+
+  runBoolean(operation) {
+    const solids = this.state.selectedIds
+      .map((id) => this.state.solids.get(id))
+      .filter(Boolean);
+    if (solids.length !== 2) {
+      this.ui.showToast('Select exactly 2 solids for Boolean operation.');
+      return;
+    }
+    try {
+      const [a, b] = solids;
+      const matA = new THREE.Matrix4().compose(a.position, new THREE.Quaternion().setFromEuler(a.rotation), a.scale);
+      const matB = new THREE.Matrix4().compose(b.position, new THREE.Quaternion().setFromEuler(b.rotation), b.scale);
+      const resultGeo = performBoolean(a.geometry, matA, b.geometry, matB, operation);
+      a.geometry.dispose();
+      b.geometry.dispose();
+      this.state.solids.delete(a.id);
+      this.state.solids.delete(b.id);
+
+      const out = this.createSolidRecord(
+        `${operation === 'union' ? 'Union' : 'Cut'} ${this.state.solids.size + 1}`,
+        'boolean',
+        resultGeo,
+        { operation }
+      );
+      this.state.solids.set(out.id, out);
+      this.state.selectedIds = [out.id];
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Boolean ${operation} completed.`);
+    } catch (err) {
+      this.ui.showToast(`Boolean failed: ${err.message}`);
+    }
+  }
+
+  setTool(tool) {
+    if (tool === 'tube') {
+      const sk = this.state.selectedIds.map((id) => this.state.sketches.get(id)).find(Boolean);
+      if (sk) {
+        this.tubeSketch(sk, sk.tubeDiameter ?? 10, sk.tubeProfile ?? 'circular');
+        return;
+      }
+    }
+    if (tool === 'loft') {
+      const closed = this.state.selectedIds.filter((id) => this.state.sketches.get(id)?.closed);
+      if (closed.length >= 2) {
+        this.runLoft();
+        return;
+      }
+      this.ui.showToast('Check 2+ closed sketches in Outliner, then press Loft.');
+    }
+    if (tool === 'union' || tool === 'subtract') {
+      const solids = this.state.selectedIds.filter((id) => this.state.solids.has(id));
+      if (solids.length === 2) {
+        this.runBoolean(tool);
+        return;
+      }
+      this.ui.showToast(`Select 2 solids in Outliner, then press ${tool === 'union' ? 'Union' : 'Cut'}.`);
+    }
+    if (tool === 'pushpull') {
+      const sk = this.state.selectedIds.map((id) => this.state.sketches.get(id)).find((s) => s?.closed);
+      if (sk) {
+        this.state.tool = 'select';
+        this.refreshUI();
+        this.ui.showToast('Drag the blue 3D arrow or use Inspector Push/Pull.');
+        return;
+      }
+    }
+
+    if (tool === 'layflat') {
+      this.state.tool = 'layflat';
+      this.refreshUI();
+      this.ui.showToast('Lay Flat active: click any solid face to sit it flat on Y=0.');
+      return;
+    }
+    if (tool === 'measure') {
+      this.state.tool = 'measure';
+      this.refreshUI();
+      this.ui.showToast('Measure active: click two points/vertices to measure in mm.');
+      return;
+    }
+
+    if (tool !== 'measure') {
+      this.sceneMgr.measureTool.clear();
+    }
+
+    this.state.tool = tool;
+    this.refreshUI();
+  }
+
+  shellSolid(solid, wallThicknessMm = 2.5, openFace = 'top') {
+    if (!solid) return;
+    try {
+      const geo = createShellGeometry(solid.geometry, { wallThicknessMm, openFace });
+      solid.geometry.dispose();
+      solid.geometry = geo;
+      solid.kind = 'shell';
+      solid.meta = { ...solid.meta, wallThicknessMm, openFace };
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Shelled solid (${wallThicknessMm} mm wall, open: ${openFace}).`);
+    } catch (err) {
+      this.ui.showToast(`Shell failed: ${err.message}`);
+    }
+  }
+
+  layFlatAtClick(ndc) {
+    const hit = this.sceneMgr.pickSurfaceHit(ndc);
+    if (!hit) {
+      this.ui.showToast('Click directly on a solid face to lay it flat.');
+      return;
+    }
+    const solid = this.state.solids.get(hit.id);
+    if (!solid) return;
+    const { angleDeg } = applyLayFlatToSolid(solid, hit.faceNormalWorld);
+    this.state.selectedIds = [solid.id];
+    this.state.tool = 'select';
+    this.state.pushHistory();
+    this.refreshUI();
+    this.ui.showToast(`Laid "${solid.name}" flat on bed (rotated ${angleDeg.toFixed(1)}°).`);
+  }
+
+  measureAtClick(ndc) {
+    const pt = this.sceneMgr.pickMeasurePoint(ndc);
+    if (!pt) return;
+    const res = this.sceneMgr.measureTool.addPoint(pt);
+    if (res?.stage === 'first') {
+      this.ui.showToast('Point A set. Click a second point/vertex.');
+    } else if (res?.stage === 'complete') {
+      this.ui.showToast(`Distance: ${res.distance.toFixed(2)} mm`);
+    }
+  }
+
+  dropSelectedToBed() {
+    const solids = this.state.selectedIds.map((id) => this.state.solids.get(id)).filter(Boolean);
+    if (solids.length === 0) return;
+    for (const s of solids) dropSolidToBed(s);
+    this.state.pushHistory();
+    this.refreshUI();
+    this.ui.showToast(`Dropped ${solids.length} solid(s) to Y=0 bed.`);
+  }
+
+  alignSelected(axis) {
+    const solids = this.state.selectedIds.map((id) => this.state.solids.get(id)).filter(Boolean);
+    if (solids.length < 2) {
+      this.ui.showToast('Select 2+ solids to align.');
+      return;
+    }
+    alignSolids(solids, axis);
+    this.state.pushHistory();
+    this.refreshUI();
+    this.ui.showToast(`Aligned ${solids.length} solids on ${axis.toUpperCase()} axis.`);
+  }
+
+  setTransformMode(mode) {
+    this.state.transformMode = mode;
+    if (this.state.tool === 'sketch') this.state.tool = 'select';
+    this.refreshUI();
+  }
+
+  setPlaneMode(mode) {
+    this.state.planeMode = mode;
+    this.sceneMgr.workplane.setMode(mode);
+    this.refreshUI();
+  }
+
+  setDepthOffset(offsetMm) {
+    this.state.depthOffset = Math.max(-100, Math.min(100, Math.round(offsetMm)));
+    this.sceneMgr.workplane.setDepthOffset(this.state.depthOffset);
+    this.refreshUI();
+  }
+
+  toggleMirrorAxis(axis) {
+    this.state.mirror[axis] = !this.state.mirror[axis];
+    this.sceneMgr.updateMirrorVisuals(this.state.mirror);
+    this.refreshUI();
+  }
+
+  toggleMirrorMerge() {
+    this.state.mirror.merge = !this.state.mirror.merge;
+    this.refreshUI();
+  }
+
+  setMaterialMode(mode) {
+    this.state.materialMode = mode;
+    this.refreshUI();
+  }
+
+  toggleFingerDraw() {
+    this.state.fingerDraw = !this.state.fingerDraw;
+    this.refreshUI();
+    this.ui.showToast(this.state.fingerDraw ? 'Finger Draw ON (touch draws)' : 'Finger Draw OFF (touch orbits)');
+  }
+
+  selectSingle(id, additive = false) {
+    if (additive) {
+      if (this.state.selectedIds.includes(id)) {
+        this.state.selectedIds = this.state.selectedIds.filter((x) => x !== id);
+      } else {
+        this.state.selectedIds = [...this.state.selectedIds, id];
+      }
+    } else {
+      this.state.selectedIds = [id];
+    }
+    this.refreshUI();
+  }
+
+  toggleSelection(id, checked) {
+    if (checked && !this.state.selectedIds.includes(id)) {
+      this.state.selectedIds = [...this.state.selectedIds, id];
+    } else if (!checked) {
+      this.state.selectedIds = this.state.selectedIds.filter((x) => x !== id);
+    }
+    this.refreshUI();
+  }
+
+  toggleVisibility(id) {
+    const obj = this.state.sketches.get(id) || this.state.solids.get(id);
+    if (!obj) return;
+    obj.visible = !obj.visible;
+    this.refreshUI();
+  }
+
+  setSolidScaleAxis(id, axis, value) {
+    const solid = this.state.solids.get(id);
+    if (!solid) return;
+    solid.scale[axis] = Math.max(0.05, value);
+    this.state.pushHistory();
+    this.refreshUI();
+  }
+
+  duplicateSelected() {
+    const created = [];
+    for (const id of this.state.selectedIds) {
+      if (this.state.solids.has(id)) {
+        const s = this.state.solids.get(id);
+        const copy = this.createSolidRecord(`${s.name} Copy`, s.kind, s.geometry.clone(), { ...s.meta });
+        copy.position.copy(s.position).add(new THREE.Vector3(16, 0, 16));
+        copy.rotation.copy(s.rotation);
+        copy.scale.copy(s.scale);
+        this.state.solids.set(copy.id, copy);
+        created.push(copy.id);
+      } else if (this.state.sketches.has(id)) {
+        const sk = this.state.sketches.get(id);
+        const copy = {
+          ...structuredClone({ ...sk, plane: undefined }),
+          id: nextId('sk'),
+          name: `${sk.name} Copy`,
+          plane: {
+            origin: sk.plane.origin.clone().addScaledVector(sk.plane.normal, 12),
+            uAxis: sk.plane.uAxis.clone(),
+            vAxis: sk.plane.vAxis.clone(),
+            normal: sk.plane.normal.clone(),
+            label: sk.plane.label,
+          },
+        };
+        this.state.sketches.set(copy.id, copy);
+        created.push(copy.id);
+      }
+    }
+    if (created.length > 0) {
+      this.state.selectedIds = created;
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Duplicated ${created.length} item(s).`);
+    }
+  }
+
+  deleteSelected() {
+    let count = 0;
+    for (const id of this.state.selectedIds) {
+      if (this.state.sketches.delete(id)) count++;
+      if (this.state.solids.has(id)) {
+        this.state.solids.get(id).geometry.dispose();
+        this.state.solids.delete(id);
+        count++;
+      }
+    }
+    this.state.selectedIds = [];
+    if (count > 0) {
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Deleted ${count} item(s).`);
+    }
+  }
+
+  syncFromTransformGizmo() {
+    const mesh = this.sceneMgr.transformControls.object;
+    if (!mesh || !mesh.userData?.id) return;
+    const solid = this.state.solids.get(mesh.userData.id);
+    if (!solid) return;
+    solid.position.copy(mesh.position);
+    solid.rotation.copy(mesh.rotation);
+    solid.scale.copy(mesh.scale);
+    this.updateMetrics();
+  }
+
+  loadSnapshot(snap) {
+    if (!snap) return;
+    for (const s of this.state.solids.values()) s.geometry.dispose();
+    this.state.sketches.clear();
+    this.state.solids.clear();
+
+    const allIds = [];
+    for (const sk of snap.sketches || []) {
+      allIds.push(sk.id);
+      this.state.sketches.set(sk.id, {
+        ...sk,
+        plane: deserializePlane(sk.plane),
+        rawPoints: (sk.rawPoints || []).map(([x, y]) => ({ x, y })),
+        cleanPoints: (sk.cleanPoints || []).map(([x, y]) => ({ x, y })),
+        points: (sk.points || []).map(([x, y]) => ({ x, y })),
+      });
+    }
+    for (const so of snap.solids || []) {
+      allIds.push(so.id);
+      this.state.solids.set(so.id, {
+        id: so.id,
+        name: so.name,
+        visible: so.visible !== false,
+        kind: so.kind,
+        meta: so.meta || {},
+        position: new THREE.Vector3(...(so.position || [0, 0, 0])),
+        rotation: new THREE.Euler(...(so.rotation || [0, 0, 0])),
+        scale: new THREE.Vector3(...(so.scale || [1, 1, 1])),
+        geometry: deserializeGeometry(so.geometry),
+      });
+    }
+    syncIdCounter(allIds);
+    this.state.selectedIds = (snap.selectedIds || []).filter((id) => this.state.sketches.has(id) || this.state.solids.has(id));
+    if (snap.mirror) {
+      this.state.mirror = { ...snap.mirror };
+      this.sceneMgr.updateMirrorVisuals(this.state.mirror);
+    }
+    if (snap.materialMode) this.state.materialMode = snap.materialMode;
+    if (snap.ghostSketches !== undefined) this.state.ghostSketches = Boolean(snap.ghostSketches);
+    this.refreshUI();
+  }
+
+  undo() {
+    const snap = this.state.undoSnapshot();
+    if (snap) {
+      this.loadSnapshot(snap);
+      this.ui.showToast('Undo');
+    }
+  }
+
+  redo() {
+    const snap = this.state.redoSnapshot();
+    if (snap) {
+      this.loadSnapshot(snap);
+      this.ui.showToast('Redo');
+    }
+  }
+
+  loadTemplate(name, toast = true) {
+    for (const s of this.state.solids.values()) s.geometry.dispose();
+    this.state.sketches.clear();
+    this.state.solids.clear();
+
+    const tpl = loadTemplateData(name);
+    for (const sk of tpl.sketches) this.state.sketches.set(sk.id, sk);
+    for (const so of tpl.solids) this.state.solids.set(so.id, so);
+    this.state.selectedIds = tpl.sketches.length > 0 ? [tpl.sketches[0].id] : tpl.solids.length > 0 ? [tpl.solids[0].id] : [];
+    this.state.pushHistory();
+    this.refreshUI();
+    if (toast) this.ui.showToast(tpl.message);
+  }
+
+  saveProjectJSON() {
+    const json = JSON.stringify(this.state.exportProjectJSON(), null, 2);
+    const buf = new TextEncoder().encode(json).buffer;
+    downloadArrayBuffer(buf, 'sketch3d-project.json', 'application/json');
+    this.ui.showToast('Saved sketch3d-project.json');
+  }
+
+  async loadProjectFile(file) {
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+      this.loadSnapshot(data);
+      this.state.pushHistory();
+      this.ui.showToast(`Loaded ${file.name}`);
+    } catch (err) {
+      this.ui.showToast(`Load failed: ${err.message}`);
+    }
+  }
+
+  exportSTL() {
+    const meshes = this.sceneMgr.getVisibleSolidMeshes();
+    if (meshes.length === 0) {
+      this.ui.showToast('No visible solids to export.');
+      return;
+    }
+    try {
+      const buf = buildBinarySTL(meshes);
+      downloadArrayBuffer(buf, 'sketch3d-model.stl', 'model/stl');
+      this.ui.showToast(`Exported Binary STL (${(buf.byteLength / 1024).toFixed(1)} KB).`);
+    } catch (err) {
+      this.ui.showToast(`STL export failed: ${err.message}`);
+    }
+  }
+
+  export3MF() {
+    const meshes = this.sceneMgr.getVisibleSolidMeshes();
+    if (meshes.length === 0) {
+      this.ui.showToast('No visible solids to export.');
+      return;
+    }
+    try {
+      const buf = build3MF(meshes);
+      downloadArrayBuffer(buf, 'sketch3d-model.3mf', 'model/3mf');
+      this.ui.showToast(`Exported multi-part .3MF (${meshes.length} part(s), ${(buf.byteLength / 1024).toFixed(1)} KB).`);
+    } catch (err) {
+      this.ui.showToast(`.3MF export failed: ${err.message}`);
+    }
+  }
+
+  async exportGLB() {
+    const meshes = this.sceneMgr.getVisibleSolidMeshes();
+    if (meshes.length === 0) {
+      this.ui.showToast('No visible solids to export.');
+      return;
+    }
+    try {
+      const buf = await exportGLB(meshes);
+      downloadArrayBuffer(buf, 'sketch3d-model.glb', 'model/gltf-binary');
+      this.ui.showToast(`Exported GLB (${(buf.byteLength / 1024).toFixed(1)} KB).`);
+    } catch (err) {
+      this.ui.showToast(`GLB export failed: ${err.message}`);
+    }
+  }
+
+  updateMetrics() {
+    const meshes = this.sceneMgr.getVisibleSolidMeshes();
+    if (meshes.length === 0) {
+      this.ui.updateAnalysis(null);
+      return;
+    }
+
+    let totalTris = 0;
+    let totalVolCm3 = 0;
+    let totalWeight = 0;
+    let openEdges = 0;
+    let nonManifold = 0;
+    const min = new THREE.Vector3(Infinity, Infinity, Infinity);
+    const max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+
+    for (const mesh of meshes) {
+      mesh.updateWorldMatrix(true, false);
+      const temp = mesh.geometry.clone();
+      temp.applyMatrix4(mesh.matrixWorld);
+      const a = analyzeManifold(temp);
+      temp.dispose();
+
+      totalTris += a.triangleCount;
+      totalVolCm3 += a.volumeCm3;
+      totalWeight += a.plaWeightGrams;
+      openEdges += a.openEdges;
+      nonManifold += a.nonManifoldEdges;
+      min.min(new THREE.Vector3(...a.boundingBox.min));
+      max.max(new THREE.Vector3(...a.boundingBox.max));
+    }
+
+    this.ui.updateAnalysis({
+      triangleCount: totalTris,
+      volumeCm3: totalVolCm3,
+      plaWeightGrams: totalWeight,
+      openEdges,
+      nonManifoldEdges: nonManifold,
+      isWatertight: totalTris > 0 && openEdges === 0 && nonManifold === 0,
+      boundingBox: {
+        width: max.x - min.x,
+        height: max.y - min.y,
+        depth: max.z - min.z,
+      },
+    });
+  }
+
+  refreshSceneAndMetrics() {
+    this.sceneMgr.syncSketches(this.state.sketches, this.state.selectedIds, this.state.ghostSketches);
+    this.sceneMgr.syncSolids(
+      this.state.solids,
+      this.state.selectedIds,
+      this.state.materialMode,
+      this.state.transformMode,
+      this.state.tool
+    );
+    this.sceneMgr.syncPushPullHandle(this.state.sketches, this.state.selectedIds);
+    this.updateMetrics();
+  }
+
+  getSerializedCadState() {
+    const snap = this.state.exportProjectJSON();
+    return {
+      ghostSketches: Boolean(this.state.ghostSketches),
+      selectedIds: [...this.state.selectedIds],
+      sketches: snap.sketches,
+      solids: snap.solids.map((s) => ({
+        id: s.id,
+        name: s.name,
+        kind: s.kind,
+        visible: s.visible,
+        position: s.position,
+        rotation: s.rotation,
+        scale: s.scale,
+      })),
+    };
+  }
+
+  async copyAIContextPrompt() {
+    const prompt = buildAIContextPrompt(this.state.exportProjectJSON());
+    try {
+      await navigator.clipboard.writeText(prompt);
+      this.ui.showToast('Copied 3D context prompt to clipboard.');
+    } catch {
+      const ta = document.getElementById('ai-json-input');
+      if (ta) {
+        ta.value = prompt;
+        ta.select();
+      }
+      this.ui.showToast('Clipboard blocked — prompt placed in text box.');
+    }
+    return prompt;
+  }
+
+  applyCleanDesignPayload(payload) {
+    const res = reconstructDesign(payload);
+    if (res.mode === 'replace') {
+      for (const s of this.state.solids.values()) s.geometry.dispose();
+      this.state.solids.clear();
+    }
+    const createdIds = [];
+    for (const s of res.solids) {
+      const rec = this.createSolidRecord(s.name, s.kind, s.geometry, s.meta);
+      this.state.solids.set(rec.id, rec);
+      createdIds.push(rec.id);
+    }
+    if (res.ghostSketches && this.state.sketches.size > 0) {
+      this.state.ghostSketches = true;
+    }
+    this.state.selectedIds = createdIds;
+    this.state.pushHistory();
+    this.refreshUI();
+    this.ui.showToast(`Applied AI design: ${createdIds.length} clean solid(s).`);
+    return { createdIds, ghostSketches: this.state.ghostSketches };
+  }
+
+  toggleGhostSketches(force) {
+    this.state.ghostSketches = typeof force === 'boolean' ? force : !this.state.ghostSketches;
+    this.refreshUI();
+    this.ui.showToast(this.state.ghostSketches ? 'Ghost Sketches ON' : 'Ghost Sketches OFF');
+    return { ghostSketches: this.state.ghostSketches };
+  }
+
+  updateSolidById(id, patch = {}) {
+    const solid = this.state.solids.get(id);
+    if (!solid) throw new Error(`Solid not found: ${id}`);
+    if (typeof patch.name === 'string') solid.name = patch.name;
+    if (typeof patch.visible === 'boolean') solid.visible = patch.visible;
+    if (Array.isArray(patch.position) && patch.position.length === 3) {
+      solid.position.set(patch.position[0], patch.position[1], patch.position[2]);
+    }
+    if (Array.isArray(patch.rotationDeg) && patch.rotationDeg.length === 3) {
+      solid.rotation.set(
+        (patch.rotationDeg[0] * Math.PI) / 180,
+        (patch.rotationDeg[1] * Math.PI) / 180,
+        (patch.rotationDeg[2] * Math.PI) / 180
+      );
+    }
+    if (Array.isArray(patch.scale) && patch.scale.length === 3) {
+      solid.scale.set(patch.scale[0], patch.scale[1], patch.scale[2]);
+    }
+    this.state.pushHistory();
+    this.refreshUI();
+    return { id: solid.id, name: solid.name, visible: solid.visible };
+  }
+
+  deleteSolidsById(ids = []) {
+    const deleted = [];
+    for (const id of ids) {
+      const solid = this.state.solids.get(id);
+      if (solid) {
+        solid.geometry.dispose();
+        this.state.solids.delete(id);
+        deleted.push(id);
+      }
+    }
+    this.state.selectedIds = this.state.selectedIds.filter((id) => !deleted.includes(id));
+    if (deleted.length > 0) {
+      this.state.pushHistory();
+      this.refreshUI();
+    }
+    return { deleted };
+  }
+
+  refreshUI() {
+    this.refreshSceneAndMetrics();
+    this.ui.syncHeader(
+      this.state,
+      this.sceneMgr.workplane.getActivePlane().label,
+      Boolean(this.sceneMgr.workplane.surfaceLock)
+    );
+    this.ui.renderOutliner(this.state);
+    this.ui.renderInspector(this.state);
+  }
+}
+
+window.sketchCAD = new SketchCADApp();

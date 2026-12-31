@@ -1,0 +1,19 @@
+{
+  "name": "Freeform 3D Sketch CAD",
+  "short_name": "Sketch3D CAD",
+  "description": "Browser-based 3D freeform sketch to watertight parametric solid CAD studio.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0f1117",
+  "theme_color": "#0f1117",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

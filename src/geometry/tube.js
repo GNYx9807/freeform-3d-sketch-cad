@@ -1,0 +1,165 @@
+import * as THREE from 'three';
+import { ensureOutwardNormals, ensureUVAttribute } from './manifold.js';
+
+function cleanPath3D(points3D, closed) {
+  const out = [];
+  for (const p of points3D) {
+    const v = p instanceof THREE.Vector3 ? p.clone() : new THREE.Vector3(p.x, p.y, p.z);
+    if (out.length === 0 || out[out.length - 1].distanceTo(v) > 1e-3) {
+      out.push(v);
+    }
+  }
+  if (closed && out.length > 2 && out[0].distanceTo(out[out.length - 1]) < 1e-3) {
+    out.pop();
+  }
+  return out;
+}
+
+function buildBishopFrames(pts, closed) {
+  const n = pts.length;
+  const tangents = new Array(n);
+  const normals = new Array(n);
+  const binormals = new Array(n);
+
+  for (let i = 0; i < n; i++) {
+    let t;
+    if (closed) {
+      const prev = pts[(i - 1 + n) % n];
+      const next = pts[(i + 1) % n];
+      t = new THREE.Vector3().subVectors(next, prev);
+    } else if (i === 0) {
+      t = new THREE.Vector3().subVectors(pts[1], pts[0]);
+    } else if (i === n - 1) {
+      t = new THREE.Vector3().subVectors(pts[n - 1], pts[n - 2]);
+    } else {
+      t = new THREE.Vector3().subVectors(pts[i + 1], pts[i - 1]);
+    }
+    if (t.lengthSq() < 1e-10) t.set(0, 1, 0);
+    tangents[i] = t.normalize();
+  }
+
+  // Pick initial normal perpendicular to tangents[0]
+  const up = Math.abs(tangents[0].y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+  normals[0] = new THREE.Vector3().crossVectors(tangents[0], up).normalize();
+  binormals[0] = new THREE.Vector3().crossVectors(tangents[0], normals[0]).normalize();
+
+  // Parallel transport along path
+  const q = new THREE.Quaternion();
+  for (let i = 1; i < n; i++) {
+    q.setFromUnitVectors(tangents[i - 1], tangents[i]);
+    normals[i] = normals[i - 1].clone().applyQuaternion(q).normalize();
+    // Re-orthogonalize
+    normals[i].addScaledVector(tangents[i], -normals[i].dot(tangents[i])).normalize();
+    binormals[i] = new THREE.Vector3().crossVectors(tangents[i], normals[i]).normalize();
+  }
+
+  // Twist compensation for closed loops so the seam aligns cleanly
+  if (closed && n >= 3) {
+    q.setFromUnitVectors(tangents[n - 1], tangents[0]);
+    const closingNormal = normals[n - 1].clone().applyQuaternion(q).normalize();
+    let angle = Math.atan2(
+      new THREE.Vector3().crossVectors(closingNormal, normals[0]).dot(tangents[0]),
+      Math.max(-1, Math.min(1, closingNormal.dot(normals[0])))
+    );
+    for (let i = 0; i < n; i++) {
+      const twist = (angle * i) / n;
+      const rot = new THREE.Quaternion().setFromAxisAngle(tangents[i], twist);
+      normals[i].applyQuaternion(rot).normalize();
+      binormals[i].crossVectors(tangents[i], normals[i]).normalize();
+    }
+  }
+
+  return { tangents, normals, binormals };
+}
+
+/**
+ * Builds a watertight 3D swept tube (circular or square cross-section) along points3D.
+ * Open curves receive manifold end caps; closed curves stitch seamlessly into a torus-like loop.
+ */
+export function createTubeGeometry(points3D, options = {}) {
+  const diameter = Math.max(0.5, options.diameter ?? 10);
+  const radius = diameter * 0.5;
+  const profile = options.profile === 'square' ? 'square' : 'circular';
+  const closed = Boolean(options.closed);
+  const radialSegments = profile === 'square' ? 4 : Math.max(8, Math.round(options.radialSegments ?? 24));
+
+  const path = cleanPath3D(points3D, closed);
+  const minPts = closed ? 3 : 2;
+  if (path.length < minPts) {
+    throw new Error(`Tube requires at least ${minPts} distinct points.`);
+  }
+
+  const { normals, binormals } = buildBishopFrames(path, closed);
+
+  // Build 2D cross-section unit ring
+  const ringShape = [];
+  if (profile === 'square') {
+    const r = radius;
+    ringShape.push([r, r], [-r, r], [-r, -r], [r, -r]);
+  } else {
+    for (let s = 0; s < radialSegments; s++) {
+      const a = (s / radialSegments) * Math.PI * 2;
+      ringShape.push([Math.cos(a) * radius, Math.sin(a) * radius]);
+    }
+  }
+
+  const positions = [];
+  const indices = [];
+  const n = path.length;
+
+  for (let i = 0; i < n; i++) {
+    const p = path[i];
+    const N = normals[i];
+    const B = binormals[i];
+    for (let s = 0; s < radialSegments; s++) {
+      const [u, v] = ringShape[s];
+      positions.push(
+        p.x + N.x * u + B.x * v,
+        p.y + N.y * u + B.y * v,
+        p.z + N.z * u + B.z * v
+      );
+    }
+  }
+
+  const segCount = closed ? n : n - 1;
+  for (let i = 0; i < segCount; i++) {
+    const nextI = (i + 1) % n;
+    const baseA = i * radialSegments;
+    const baseB = nextI * radialSegments;
+    for (let s = 0; s < radialSegments; s++) {
+      const nextS = (s + 1) % radialSegments;
+      const a0 = baseA + s;
+      const a1 = baseA + nextS;
+      const b0 = baseB + s;
+      const b1 = baseB + nextS;
+      indices.push(a0, a1, b1);
+      indices.push(a0, b1, b0);
+    }
+  }
+
+  // Cap open ends sharing exact ring vertex indices
+  if (!closed) {
+    const startCenterIdx = positions.length / 3;
+    positions.push(path[0].x, path[0].y, path[0].z);
+    for (let s = 0; s < radialSegments; s++) {
+      const nextS = (s + 1) % radialSegments;
+      indices.push(startCenterIdx, nextS, s);
+    }
+
+    const endCenterIdx = positions.length / 3;
+    const lastBase = (n - 1) * radialSegments;
+    const lastPt = path[n - 1];
+    positions.push(lastPt.x, lastPt.y, lastPt.z);
+    for (let s = 0; s < radialSegments; s++) {
+      const nextS = (s + 1) % radialSegments;
+      indices.push(endCenterIdx, lastBase + s, lastBase + nextS);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  ensureUVAttribute(geo);
+  ensureOutwardNormals(geo);
+  return geo;
+}

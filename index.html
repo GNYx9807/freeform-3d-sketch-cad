@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no"
+    />
+    <meta name="theme-color" content="#0f1117" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Sketch3D CAD" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <title>Freeform 3D Sketch CAD</title>
+  </head>
+  <body>
+    <div id="app" class="studio-shell">
+      <header class="topbar" role="toolbar" aria-label="Studio controls">
+        <div class="brand-group">
+          <img src="./icon.svg" alt="" class="brand-icon" width="24" height="24" />
+          <span class="brand-name">Sketch3D CAD</span>
+        </div>
+
+        <span role="separator" aria-orientation="vertical"></span>
+
+        <div class="topbar-group" role="group" aria-label="Starter templates">
+          <label class="visually-hidden" for="template-select">Load template</label>
+          <select id="template-select" class="compact-select" aria-label="Starter template" title="Load starter scene">
+            <option value="" selected disabled>Templates…</option>
+            <option value="blank">Blank Canvas</option>
+            <option value="vase">Loft Vase Profiles</option>
+            <option value="bracket">Bracket with Cutout</option>
+            <option value="handle">3D Tube Handle</option>
+          </select>
+        </div>
+
+        <span role="separator" aria-orientation="vertical"></span>
+
+        <div class="topbar-group" role="group" aria-label="Workplane">
+          <span class="group-tag">Plane</span>
+          <button type="button" class="pill-btn" data-plane="auto" aria-pressed="true" title="Auto-align workplane to camera">Auto</button>
+          <button type="button" class="pill-btn" data-plane="XZ" aria-pressed="false" title="Lock to XZ Floor plane">XZ</button>
+          <button type="button" class="pill-btn" data-plane="XY" aria-pressed="false" title="Lock to XY Front plane">XY</button>
+          <button type="button" class="pill-btn" data-plane="YZ" aria-pressed="false" title="Lock to YZ Side plane">YZ</button>
+          <span id="surface-lock-badge" class="surface-badge" hidden>Surface</span>
+        </div>
+
+        <div class="topbar-group depth-group" role="group" aria-label="Workplane depth offset">
+          <span class="group-tag">Depth</span>
+          <button type="button" class="icon-step-btn" id="depth-minus" aria-label="Offset plane -10 mm" title="Offset -10 mm">−10</button>
+          <input
+            type="range"
+            id="depth-slider"
+            min="-100"
+            max="100"
+            step="1"
+            value="0"
+            aria-label="Workplane depth offset in millimeters"
+          />
+          <button type="button" class="icon-step-btn" id="depth-plus" aria-label="Offset plane +10 mm" title="Offset +10 mm">+10</button>
+          <button type="button" class="readout-btn" id="depth-reset" title="Reset depth offset to 0 mm">
+            <span id="depth-value">0 mm</span>
+          </button>
+        </div>
+
+        <span role="separator" aria-orientation="vertical"></span>
+
+        <div class="topbar-group" role="group" aria-label="Mirror symmetry">
+          <span class="group-tag">Mirror</span>
+          <button type="button" class="pill-btn axis-x" data-mirror="x" aria-pressed="false" title="Mirror across X=0 plane">X</button>
+          <button type="button" class="pill-btn axis-y" data-mirror="y" aria-pressed="false" title="Mirror across Y=0 plane">Y</button>
+          <button type="button" class="pill-btn axis-z" data-mirror="z" aria-pressed="false" title="Mirror across Z=0 plane">Z</button>
+          <button type="button" class="pill-btn" id="mirror-merge-btn" aria-pressed="false" title="Merge mirrored solids with Boolean Union">Merge</button>
+        </div>
+
+        <span role="separator" aria-orientation="vertical"></span>
+
+        <div class="topbar-group" role="group" aria-label="Shading mode">
+          <label class="visually-hidden" for="material-select">Material mode</label>
+          <select id="material-select" class="compact-select" aria-label="Material shading mode" title="Material shading mode">
+            <option value="cad">CAD Shaded</option>
+            <option value="clay">Matte Clay</option>
+            <option value="wireframe">Wireframe</option>
+            <option value="overhang">Overhang Check</option>
+          </select>
+        </div>
+
+        <div class="topbar-group actions-group" role="group" aria-label="History and export">
+          <button type="button" class="top-btn" id="btn-undo" aria-label="Undo" title="Undo (Ctrl/Cmd+Z)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7H4v5M4 12a8 8 0 1 0 2.3-5.7L4 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button type="button" class="top-btn" id="btn-redo" aria-label="Redo" title="Redo (Ctrl/Cmd+Shift+Z)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 7h5v5m0 0a8 8 0 1 1-2.3-5.7L20 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button type="button" class="top-btn" id="btn-save-json" title="Save project (.json)">Save</button>
+          <button type="button" class="top-btn" id="btn-load-json" title="Load project (.json)">Load</button>
+          <input type="file" id="file-load-json" accept=".json,application/json" hidden />
+          <button type="button" class="top-btn accent" id="btn-export-stl" title="Export visible solids as Binary STL (mm)">.STL</button>
+          <button type="button" class="top-btn" id="btn-export-3mf" title="Export visible solids as multi-part 3MF (mm)">.3MF</button>
+          <button type="button" class="top-btn" id="btn-export-glb" title="Export visible solids as GLB">.GLB</button>
+          <button type="button" class="top-btn" id="btn-ai-cleanup" aria-pressed="false" title="Open serverless AI Cleanup JSON panel">AI</button>
+          <span id="mcp-status-badge" class="mcp-badge mcp-offline" title="Optional local MCP bridge status">MCP: Offline</span>
+          <button type="button" class="top-btn" id="btn-toggle-inspector" aria-pressed="true" aria-label="Toggle Inspector panel" title="Toggle Inspector & Outliner">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><line x1="15" y1="4" x2="15" y2="20" stroke="currentColor" stroke-width="2"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <main class="viewport-stage">
+        <canvas id="viewport" aria-label="3D CAD workspace canvas"></canvas>
+
+        <aside class="left-toolbar" role="toolbar" aria-orientation="vertical" aria-label="Modeling tools">
+          <div class="tool-group" role="group" aria-label="Primary tools">
+            <button type="button" class="tool-btn" data-tool="select" aria-pressed="false" aria-label="Select (V)" title="Select & Transform (V)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l14 9-6 1.5L10 20z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+              <span>Select</span>
+            </button>
+            <button type="button" class="tool-btn" data-tool="sketch" aria-pressed="true" aria-label="Sketch (S)" title="Freeform 3D Sketch (S)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10zM13.5 7.5l3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Sketch</span>
+            </button>
+            <button type="button" class="tool-btn" data-tool="pushpull" aria-pressed="false" aria-label="Push / Pull (E)" title="Extrude / Cut Sketch (E)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="13" width="16" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 12V3m-4 4l4-4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Push</span>
+            </button>
+            <button type="button" class="tool-btn" data-tool="tube" aria-pressed="false" aria-label="Tube / Sweep (T)" title="Convert selected sketch to 3D Tube (T)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17c4 0 4-10 8-10s4 10 8 10" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+              <span>Tube</span>
+            </button>
+            <button type="button" class="tool-btn" data-tool="loft" aria-pressed="false" aria-label="Loft Profiles (L)" title="Loft 2+ selected closed sketches (L)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="5" ry="2.2" fill="none" stroke="currentColor" stroke-width="2"/><ellipse cx="12" cy="18" rx="8" ry="2.8" fill="none" stroke="currentColor" stroke-width="2"/><line x1="7" y1="6" x2="4" y2="18" stroke="currentColor" stroke-width="2"/><line x1="17" y1="6" x2="20" y2="18" stroke="currentColor" stroke-width="2"/></svg>
+              <span>Loft</span>
+            </button>
+            <button type="button" class="tool-btn" data-tool="union" aria-pressed="false" aria-label="Boolean Union (U)" title="Boolean Union 2 selected solids (U)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9.5" cy="12" r="5.5" fill="currentColor" opacity="0.28"/><circle cx="14.5" cy="12" r="5.5" fill="currentColor" opacity="0.28"/><path d="M12 7a5.5 5.5 0 1 0 0 10 5.5 5.5 0 1 0 0-10z" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+              <span>Union</span>
+            </button>
+            <button type="button" class="tool-btn" data-tool="subtract" aria-pressed="false" aria-label="Boolean Subtract (B)" title="Boolean Subtract second solid from first (B)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="6" width="11" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="15.5" cy="12" r="4.5" fill="#0f1117" stroke="currentColor" stroke-width="2" stroke-dasharray="2 2"/></svg>
+              <span>Cut</span>
+            </button>
+            <button type="button" class="tool-btn" data-tool="layflat" aria-pressed="false" aria-label="Lay Flat (F)" title="Click a solid face to lay it flat on Y=0 bed (F)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M7 13l5-8 5 8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><path d="M12 13v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <span>Flat</span>
+            </button>
+            <button type="button" class="tool-btn" data-tool="measure" aria-pressed="false" aria-label="Measure (M)" title="Measure 3D distance between two points (M)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 16L16 4l4 4L8 20z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 11l2 2m1-4l2 2m-8 3l2 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+              <span>Measure</span>
+            </button>
+          </div>
+
+          <span role="separator" aria-orientation="horizontal"></span>
+
+          <div class="tool-group" role="group" aria-label="Input and transform">
+            <button type="button" class="tool-btn finger-btn" id="btn-finger-draw" aria-pressed="false" aria-label="Finger Draw" title="Allow touch finger drawing without stylus">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 11V5a2 2 0 1 1 4 0v5h1.5a2 2 0 0 1 2 2v1h.5a2 2 0 0 1 2 2v2a5 5 0 0 1-5 5H11a5 5 0 0 1-4.5-2.8L4 14.5a1.5 1.5 0 0 1 2.5-1.5L9 15z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+              <span>Finger</span>
+            </button>
+            <div class="mini-transform-row" role="group" aria-label="Transform gizmo mode">
+              <button type="button" class="mini-btn" data-transform="translate" aria-pressed="true" title="Move gizmo">M</button>
+              <button type="button" class="mini-btn" data-transform="rotate" aria-pressed="false" title="Rotate gizmo">R</button>
+              <button type="button" class="mini-btn" data-transform="scale" aria-pressed="false" title="Scale gizmo">S</button>
+            </div>
+          </div>
+        </aside>
+
+        <div class="viewport-hud" aria-hidden="true">
+          <span id="hud-plane">Plane: Auto (XZ)</span>
+          <span id="hud-hint">Pen draws · Touch orbits · Right-drag / Space orbits</span>
+        </div>
+
+        <aside id="inspector-drawer" class="right-drawer" aria-label="Outliner and Inspector">
+          <section class="panel-section outliner-section">
+            <div class="section-header">
+              <h2>Outliner</h2>
+              <div class="section-actions">
+                <button type="button" class="xs-btn" id="btn-duplicate" title="Duplicate selected">Dup</button>
+                <button type="button" class="xs-btn danger" id="btn-delete" title="Delete selected">Del</button>
+              </div>
+            </div>
+            <div id="outliner-list" class="outliner-list" role="region" aria-label="Scene objects"></div>
+          </section>
+
+          <section class="panel-section inspector-section">
+            <div class="section-header">
+              <h2>Inspector</h2>
+              <span id="selection-badge" class="selection-badge">None</span>
+            </div>
+            <div id="inspector-content" class="inspector-content">
+              <p class="empty-note">Select a sketch or solid, or draw directly on the 3D plane.</p>
+            </div>
+          </section>
+
+          <section id="ai-cleanup-panel" class="panel-section ai-section" hidden>
+            <div class="section-header">
+              <h2>AI Cleanup (JSON)</h2>
+              <button type="button" class="xs-btn" id="btn-ghost-toggle" aria-pressed="false" title="Show rough sketches as translucent ghost guides">Ghost</button>
+            </div>
+            <button type="button" class="ai-copy-btn" id="btn-ai-copy-prompt">Copy 3D Context Prompt</button>
+            <textarea
+              id="ai-json-input"
+              class="ai-json-input"
+              rows="5"
+              placeholder='Paste AI JSON design here ({ "parts": [...], "booleans": [...] })'
+              aria-label="AI generated parametric 3D JSON"
+            ></textarea>
+            <p id="ai-error-msg" class="ai-error" hidden></p>
+            <button type="button" class="primary-action" id="btn-ai-apply">Paste &amp; Apply AI JSON</button>
+          </section>
+
+          <section class="panel-section analysis-section">
+            <div class="section-header">
+              <h2>Print Analysis</h2>
+              <span id="watertight-badge" class="wt-badge wt-empty">No Solids</span>
+            </div>
+            <div class="metrics-grid">
+              <div class="metric-card">
+                <span class="metric-label">Bounding Box</span>
+                <span id="metric-bbox" class="metric-value">—</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Triangles</span>
+                <span id="metric-tris" class="metric-value">0</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Volume</span>
+                <span id="metric-volume" class="metric-value">0.00 cm³</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Est. PLA (1.24)</span>
+                <span id="metric-weight" class="metric-value">0.0 g</span>
+              </div>
+            </div>
+          </section>
+        </aside>
+
+        <div id="measure-label" class="measure-label" hidden></div>
+
+        <div id="status-toast" class="status-toast" role="status" aria-live="polite"></div>
+      </main>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

@@ -1,0 +1,207 @@
+import * as THREE from 'three';
+
+/**
+ * Tablet-first input router separating stylus/drawing from touch/camera orbiting.
+ * - pointerType === 'pen': draws directly without switching mode.
+ * - pointerType === 'touch': orbits/zooms camera unless fingerDraw is enabled.
+ * - mouse: in Sketch mode left-drag draws; right-drag or Space+drag orbits.
+ */
+export class InputRouter {
+  constructor(canvas, camera, controls, workplane, callbacks) {
+    this.canvas = canvas;
+    this.camera = camera;
+    this.controls = controls;
+    this.workplane = workplane;
+    this.cb = callbacks;
+
+    this.raycaster = new THREE.Raycaster();
+    this.ndc = new THREE.Vector2();
+    this.spaceDown = false;
+    this.drawing = false;
+    this.activePointerId = null;
+    this.strokePlane = null;
+    this.strokeThreePlane = null;
+    this.rawPoints2D = [];
+    this.previewLine = null;
+    this.activeTouches = new Set();
+
+    this.handlePointerDown = this.onPointerDown.bind(this);
+    this.handlePointerMove = this.onPointerMove.bind(this);
+    this.handlePointerUp = this.onPointerUp.bind(this);
+    this.handleKeyDown = this.onKeyDown.bind(this);
+    this.handleKeyUp = this.onKeyUp.bind(this);
+
+    canvas.addEventListener('pointerdown', this.handlePointerDown);
+    window.addEventListener('pointermove', this.handlePointerMove);
+    window.addEventListener('pointerup', this.handlePointerUp);
+    window.addEventListener('pointercancel', this.handlePointerUp);
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+  }
+
+  setNDC(event) {
+    const rect = this.canvas.getBoundingClientRect();
+    this.ndc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    this.ndc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+  }
+
+  onKeyDown(e) {
+    if (e.code === 'Space' && !e.target.matches('input, select, textarea')) {
+      this.spaceDown = true;
+    }
+  }
+
+  onKeyUp(e) {
+    if (e.code === 'Space') {
+      this.spaceDown = false;
+    }
+  }
+
+  shouldDraw(event) {
+    if (this.spaceDown || event.button === 1 || event.button === 2) return false;
+    const state = this.cb.getState();
+
+    // Stylus / Apple Pencil always draws immediately without mode switch
+    if (event.pointerType === 'pen') {
+      return true;
+    }
+
+    // Touch controls camera unless Finger Draw toggle is active and only 1 finger is down
+    if (event.pointerType === 'touch') {
+      return state.fingerDraw && this.activeTouches.size <= 1;
+    }
+
+    // Desktop mouse: draw when in Sketch tool with left button
+    return state.tool === 'sketch' && event.button === 0;
+  }
+
+  onPointerDown(event) {
+    if (event.pointerType === 'touch') {
+      this.activeTouches.add(event.pointerId);
+      if (this.activeTouches.size > 1 && this.drawing) {
+        this.cancelStroke();
+        this.controls.enabled = true;
+        return;
+      }
+    }
+
+    this.setNDC(event);
+
+    // Let active push/pull handle consume drag first
+    if (this.cb.onHandlePointerDown && this.cb.onHandlePointerDown(this.ndc, event)) {
+      this.controls.enabled = false;
+      return;
+    }
+
+    if (this.shouldDraw(event)) {
+      this.raycaster.setFromCamera(this.ndc, this.camera);
+
+      // Draw-on-Surface: if starting on an existing solid mesh, lock to its surface plane
+      const solidMeshes = this.cb.getSolidMeshes();
+      const hits = solidMeshes.length > 0 ? this.raycaster.intersectObjects(solidMeshes, false) : [];
+      if (hits.length > 0 && hits[0].face) {
+        const hit = hits[0];
+        const worldNormal = hit.face.normal
+          .clone()
+          .transformDirection(hit.object.matrixWorld)
+          .normalize();
+        this.strokePlane = this.workplane.lockToSurface(hit.point, worldNormal);
+        this.cb.onSurfaceLockChange?.(true);
+      } else {
+        this.workplane.clearSurfaceLock();
+        this.cb.onSurfaceLockChange?.(false);
+        this.strokePlane = this.workplane.getActivePlane();
+      }
+
+      this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
+      const hitPt = new THREE.Vector3();
+      if (!this.raycaster.ray.intersectPlane(this.strokeThreePlane, hitPt)) {
+        return;
+      }
+
+      this.drawing = true;
+      this.activePointerId = event.pointerId;
+      this.controls.enabled = false;
+      this.rawPoints2D = [this.workplane.projectPointTo2D(hitPt, this.strokePlane)];
+      this.canvas.setPointerCapture?.(event.pointerId);
+      this.cb.onStrokeStart?.(hitPt, this.strokePlane);
+      return;
+    }
+
+    // Non-drawing click: handle 3D object selection on left click / single touch
+    if (event.button === 0 || event.pointerType === 'touch') {
+      this.pointerDownPos = { x: event.clientX, y: event.clientY };
+    }
+  }
+
+  onPointerMove(event) {
+    this.setNDC(event);
+
+    if (this.cb.onHandlePointerMove && this.cb.onHandlePointerMove(this.ndc, event)) {
+      return;
+    }
+
+    if (!this.drawing || event.pointerId !== this.activePointerId) return;
+
+    this.raycaster.setFromCamera(this.ndc, this.camera);
+    const hitPt = new THREE.Vector3();
+    if (!this.raycaster.ray.intersectPlane(this.strokeThreePlane, hitPt)) return;
+
+    const p2 = this.workplane.projectPointTo2D(hitPt, this.strokePlane);
+    const last = this.rawPoints2D[this.rawPoints2D.length - 1];
+    if (!last || Math.hypot(p2.x - last.x, p2.y - last.y) >= 0.6) {
+      this.rawPoints2D.push(p2);
+      this.cb.onStrokeUpdate?.(this.rawPoints2D, this.strokePlane);
+    }
+  }
+
+  onPointerUp(event) {
+    if (event.pointerType === 'touch') {
+      this.activeTouches.delete(event.pointerId);
+    }
+
+    if (this.cb.onHandlePointerUp && this.cb.onHandlePointerUp(event)) {
+      this.controls.enabled = true;
+      return;
+    }
+
+    if (this.drawing && event.pointerId === this.activePointerId) {
+      const pts = this.rawPoints2D;
+      const plane = this.strokePlane;
+      this.drawing = false;
+      this.activePointerId = null;
+      this.controls.enabled = true;
+      this.canvas.releasePointerCapture?.(event.pointerId);
+      if (pts.length >= 2) {
+        this.cb.onStrokeEnd?.(pts, plane);
+      } else {
+        this.cb.onStrokeCancel?.();
+      }
+      this.rawPoints2D = [];
+      return;
+    }
+
+    // Simple click selection when pointer moved < 5px
+    if (this.pointerDownPos && Math.hypot(event.clientX - this.pointerDownPos.x, event.clientY - this.pointerDownPos.y) < 5) {
+      this.setNDC(event);
+      this.cb.onClickSelect?.(this.ndc, event);
+    }
+    this.pointerDownPos = null;
+  }
+
+  cancelStroke() {
+    this.drawing = false;
+    this.activePointerId = null;
+    this.rawPoints2D = [];
+    this.cb.onStrokeCancel?.();
+  }
+
+  dispose() {
+    this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    window.removeEventListener('pointermove', this.handlePointerMove);
+    window.removeEventListener('pointerup', this.handlePointerUp);
+    window.removeEventListener('pointercancel', this.handlePointerUp);
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+  }
+}

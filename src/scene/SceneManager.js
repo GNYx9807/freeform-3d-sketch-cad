@@ -1,0 +1,411 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import { plane2DTo3D } from '../geometry/manifold.js';
+import { getSolidMaterial } from '../geometry/materials.js';
+import { WorkplaneManager } from '../interaction/workplane.js';
+import { PushPullHandle } from '../interaction/pushPullHandle.js';
+import { MeasureTool } from '../interaction/measureTool.js';
+
+export class SceneManager {
+  constructor(canvas, callbacks) {
+    this.canvas = canvas;
+    this.cb = callbacks;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x0b0e14);
+
+    this.camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.5, 5000);
+    this.camera.position.set(115, 95, 130);
+
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight, false);
+
+    // Studio Lighting
+    const hemi = new THREE.HemisphereLight(0xe2eeff, 0x1e2536, 0.85);
+    this.scene.add(hemi);
+
+    const key = new THREE.DirectionalLight(0xffffff, 1.15);
+    key.position.set(140, 220, 120);
+    this.scene.add(key);
+
+    const rim = new THREE.DirectionalLight(0x60a5fa, 0.45);
+    rim.position.set(-140, 60, -160);
+    this.scene.add(rim);
+
+    // Subtle world origin axes
+    const axes = new THREE.AxesHelper(24);
+    axes.position.set(0, 0.05, 0);
+    this.scene.add(axes);
+
+    // OrbitControls: right-drag / 1-finger touch orbits, 2-finger zooms/pans
+    this.controls = new OrbitControls(this.camera, canvas);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.08;
+    this.controls.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.DOLLY,
+      RIGHT: THREE.MOUSE.ROTATE,
+    };
+    this.controls.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_PAN,
+    };
+    this.controls.target.set(0, 12, 0);
+
+    // TransformControls (Three.js r179+: add .getHelper() to scene, NOT transformControls directly)
+    this.transformControls = new TransformControls(this.camera, canvas);
+    this.transformControls.setSize(0.75);
+    this.transformHelper = this.transformControls.getHelper();
+    this.scene.add(this.transformHelper);
+
+    this.transformControls.addEventListener('dragging-changed', (e) => {
+      this.controls.enabled = !e.value;
+      if (!e.value) {
+        this.cb.onTransformCommit?.();
+      }
+    });
+    this.transformControls.addEventListener('objectChange', () => {
+      this.cb.onTransformChange?.();
+    });
+
+    this.workplane = new WorkplaneManager(this.scene);
+    this.pushPull = new PushPullHandle(this.scene, this.camera, {
+      onCommit: (sketch, height) => this.cb.onPushPullCommit?.(sketch, height),
+    });
+    this.measureTool = new MeasureTool(this.scene, this.camera, document.getElementById('measure-label'));
+
+    // Mirror plane indicators
+    this.mirrorPlanes = {
+      x: this.createMirrorPlaneMesh(0xef4444, new THREE.Euler(0, Math.PI / 2, 0)),
+      y: this.createMirrorPlaneMesh(0x10b981, new THREE.Euler(Math.PI / 2, 0, 0)),
+      z: this.createMirrorPlaneMesh(0x3b82f6, new THREE.Euler(0, 0, 0)),
+    };
+    Object.values(this.mirrorPlanes).forEach((m) => this.scene.add(m));
+
+    // Containers
+    this.sketchesGroup = new THREE.Group();
+    this.sketchesGroup.name = 'SketchesGroup';
+    this.solidsGroup = new THREE.Group();
+    this.solidsGroup.name = 'SolidsGroup';
+    this.scene.add(this.sketchesGroup, this.solidsGroup);
+
+    this.sketchObjects = new Map();
+    this.solidMeshes = new Map();
+    this.previewLine = null;
+    this.raycaster = new THREE.Raycaster();
+
+    // Resize handling
+    this.resizeObserver = new ResizeObserver(() => this.resize());
+    if (canvas.parentElement) {
+      this.resizeObserver.observe(canvas.parentElement);
+    }
+    this.resize();
+
+    this.rafId = null;
+    this.animate = this.animate.bind(this);
+    this.rafId = requestAnimationFrame(this.animate);
+  }
+
+  createMirrorPlaneMesh(color, euler) {
+    const geo = new THREE.PlaneGeometry(180, 180);
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.1,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.rotation.copy(euler);
+    mesh.visible = false;
+    return mesh;
+  }
+
+  updateMirrorVisuals(mirror) {
+    this.mirrorPlanes.x.visible = Boolean(mirror.x);
+    this.mirrorPlanes.y.visible = Boolean(mirror.y);
+    this.mirrorPlanes.z.visible = Boolean(mirror.z);
+  }
+
+  resize() {
+    const parent = this.canvas.parentElement;
+    const width = parent ? parent.clientWidth : window.innerWidth;
+    const height = parent ? parent.clientHeight : window.innerHeight;
+    if (width < 2 || height < 2) return;
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(width, height, false);
+  }
+
+  animate() {
+    this.rafId = requestAnimationFrame(this.animate);
+    this.controls.update();
+    if (this.workplane.updateFromCamera(this.camera)) {
+      this.cb.onWorkplaneChange?.(this.workplane.getActivePlane().label);
+    }
+    this.measureTool.updateLabelPosition(this.canvas);
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  updateLiveStroke(points2D, plane) {
+    if (this.previewLine) {
+      this.scene.remove(this.previewLine);
+      this.previewLine.geometry.dispose();
+      this.previewLine = null;
+    }
+    if (!points2D || points2D.length < 2) return;
+    const pts3 = points2D.map((p) => plane2DTo3D(p, plane));
+    const geo = new THREE.BufferGeometry().setFromPoints(pts3);
+    const mat = new THREE.LineBasicMaterial({ color: 0xfbbf24, linewidth: 2 });
+    this.previewLine = new THREE.Line(geo, mat);
+    this.scene.add(this.previewLine);
+  }
+
+  clearLiveStroke() {
+    if (this.previewLine) {
+      this.scene.remove(this.previewLine);
+      this.previewLine.geometry.dispose();
+      this.previewLine = null;
+    }
+  }
+
+  syncSketches(sketchesMap, selectedIds, ghostMode = false) {
+    const alive = new Set();
+    for (const [id, sk] of sketchesMap.entries()) {
+      alive.add(id);
+      let line = this.sketchObjects.get(id);
+      const pts2 = sk.mode === 'raw' ? sk.rawPoints : sk.points;
+      const pts3 = pts2.map((p) => plane2DTo3D(p, sk.plane));
+      if (sk.closed && pts3.length >= 3) {
+        pts3.push(pts3[0].clone());
+      }
+      const isSelected = selectedIds.includes(id);
+      const baseColor = isSelected ? 0x38bdf8 : sk.type === 'circle' ? 0x34d399 : sk.type === 'rectangle' ? 0xa78bfa : 0xfbbf24;
+      const color = ghostMode && !isSelected ? 0x64748b : baseColor;
+
+      if (!line) {
+        const geo = new THREE.BufferGeometry().setFromPoints(pts3);
+        const mat = new THREE.LineBasicMaterial({
+          color,
+          transparent: ghostMode && !isSelected,
+          opacity: ghostMode && !isSelected ? 0.3 : 1.0,
+        });
+        line = new THREE.Line(geo, mat);
+        line.userData = { id, kind: 'sketch' };
+        this.sketchObjects.set(id, line);
+        this.sketchesGroup.add(line);
+      } else {
+        line.geometry.dispose();
+        line.geometry = new THREE.BufferGeometry().setFromPoints(pts3);
+        line.material.color.setHex(color);
+        line.material.transparent = ghostMode && !isSelected;
+        line.material.opacity = ghostMode && !isSelected ? 0.3 : 1.0;
+        line.material.needsUpdate = true;
+      }
+      line.visible = sk.visible;
+    }
+
+    for (const [id, obj] of this.sketchObjects.entries()) {
+      if (!alive.has(id)) {
+        this.sketchesGroup.remove(obj);
+        obj.geometry.dispose();
+        obj.material.dispose();
+        this.sketchObjects.delete(id);
+      }
+    }
+  }
+
+  syncSolids(solidsMap, selectedIds, materialMode, transformMode, tool) {
+    const alive = new Set();
+    for (const [id, solid] of solidsMap.entries()) {
+      alive.add(id);
+      let mesh = this.solidMeshes.get(id);
+      const isSelected = selectedIds.includes(id);
+
+      if (!mesh) {
+        mesh = new THREE.Mesh(solid.geometry, getSolidMaterial(materialMode, isSelected));
+        mesh.userData = { id, kind: 'solid', name: solid.name };
+        this.solidMeshes.set(id, mesh);
+        this.solidsGroup.add(mesh);
+      } else {
+        mesh.userData.name = solid.name;
+        if (mesh.geometry !== solid.geometry) {
+          mesh.geometry = solid.geometry;
+        }
+        mesh.material = getSolidMaterial(materialMode, isSelected);
+      }
+
+      mesh.position.copy(solid.position);
+      mesh.rotation.copy(solid.rotation);
+      mesh.scale.copy(solid.scale);
+      mesh.visible = solid.visible;
+    }
+
+    for (const [id, mesh] of this.solidMeshes.entries()) {
+      if (!alive.has(id)) {
+        if (this.transformControls.object === mesh) {
+          this.transformControls.detach();
+        }
+        this.solidsGroup.remove(mesh);
+        this.solidMeshes.delete(id);
+      }
+    }
+
+    // Attach TransformControls only when a single solid is selected and in Select/PushPull mode
+    const primarySolidId = selectedIds.length === 1 && solidsMap.has(selectedIds[0]) ? selectedIds[0] : null;
+    if (primarySolidId && (tool === 'select' || tool === 'pushpull')) {
+      const target = this.solidMeshes.get(primarySolidId);
+      if (target && target.visible) {
+        this.transformControls.setMode(transformMode);
+        this.transformControls.attach(target);
+      } else {
+        this.transformControls.detach();
+      }
+    } else {
+      this.transformControls.detach();
+    }
+  }
+
+  syncPushPullHandle(sketchesMap, selectedIds) {
+    if (selectedIds.length === 1 && sketchesMap.has(selectedIds[0])) {
+      this.pushPull.attachToSketch(sketchesMap.get(selectedIds[0]));
+    } else {
+      this.pushPull.attachToSketch(null);
+    }
+  }
+
+  getVisibleSolidMeshes() {
+    const out = [];
+    for (const mesh of this.solidMeshes.values()) {
+      if (mesh.visible) out.push(mesh);
+    }
+    return out;
+  }
+
+  pickSurfaceHit(ndc) {
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const solidHits = this.raycaster.intersectObjects(this.getVisibleSolidMeshes(), false);
+    if (solidHits.length === 0 || !solidHits[0].face) return null;
+    const hit = solidHits[0];
+    const faceNormalWorld = hit.face.normal
+      .clone()
+      .transformDirection(hit.object.matrixWorld)
+      .normalize();
+    return {
+      id: hit.object.userData.id,
+      point: hit.point.clone(),
+      faceNormalWorld,
+      hit,
+    };
+  }
+
+  pickMeasurePoint(ndc) {
+    this.raycaster.setFromCamera(ndc, this.camera);
+    return this.measureTool.pickPoint(this.raycaster, this.getVisibleSolidMeshes(), this.workplane);
+  }
+
+  pickObject(ndc) {
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const solidHits = this.raycaster.intersectObjects(this.getVisibleSolidMeshes(), false);
+    if (solidHits.length > 0) {
+      return { id: solidHits[0].object.userData.id, kind: 'solid' };
+    }
+    const sketchLines = Array.from(this.sketchObjects.values()).filter((l) => l.visible);
+    this.raycaster.params.Line.threshold = 4;
+    const skHits = this.raycaster.intersectObjects(sketchLines, false);
+    if (skHits.length > 0) {
+      return { id: skHits[0].object.userData.id, kind: 'sketch' };
+    }
+    return null;
+  }
+
+  /**
+   * Renders Front (+Z), Right (+X), Top (+Y), and Isometric views into a 2x2 labeled PNG data URL
+   * without disturbing the active user camera or canvas size.
+   */
+  capture4ViewSnapshot(size = 768) {
+    const half = Math.floor(size / 2);
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = size;
+    outCanvas.height = size;
+    const ctx = outCanvas.getContext('2d');
+    ctx.fillStyle = '#0b0e14';
+    ctx.fillRect(0, 0, size, size);
+
+    // Compute scene bounding box across visible solids & sketches
+    const bb = new THREE.Box3();
+    for (const m of this.getVisibleSolidMeshes()) {
+      m.updateWorldMatrix(true, false);
+      bb.expandByObject(m);
+    }
+    for (const l of this.sketchObjects.values()) {
+      if (l.visible) bb.expandByObject(l);
+    }
+    if (bb.isEmpty()) {
+      bb.set(new THREE.Vector3(-40, 0, -40), new THREE.Vector3(40, 40, 40));
+    }
+
+    const center = new THREE.Vector3();
+    const span = new THREE.Vector3();
+    bb.getCenter(center);
+    bb.getSize(span);
+    const maxDim = Math.max(span.x, span.y, span.z, 30);
+    const dist = maxDim * 2.1;
+
+    const views = [
+      { label: 'FRONT (+Z)', x: 0, y: 0, pos: [center.x, center.y, center.z + dist], up: [0, 1, 0] },
+      { label: 'RIGHT (+X)', x: half, y: 0, pos: [center.x + dist, center.y, center.z], up: [0, 1, 0] },
+      { label: 'TOP (+Y)', x: 0, y: half, pos: [center.x, center.y + dist, center.z + 0.01], up: [0, 0, -1] },
+      { label: 'ISOMETRIC', x: half, y: half, pos: [center.x + dist * 0.72, center.y + dist * 0.62, center.z + dist * 0.72], up: [0, 1, 0] },
+    ];
+
+    const savedHelperVis = this.transformHelper.visible;
+    const savedPushVis = this.pushPull.group.visible;
+    this.transformHelper.visible = false;
+    this.pushPull.group.visible = false;
+
+    const tempCam = new THREE.PerspectiveCamera(38, 1, 0.5, 5000);
+    const prevSize = new THREE.Vector2();
+    this.renderer.getSize(prevSize);
+    const prevPixelRatio = this.renderer.getPixelRatio();
+
+    this.renderer.setPixelRatio(1);
+    this.renderer.setSize(half, half, false);
+
+    for (const v of views) {
+      tempCam.position.set(...v.pos);
+      tempCam.up.set(...v.up);
+      tempCam.lookAt(center);
+      this.renderer.render(this.scene, tempCam);
+      ctx.drawImage(this.renderer.domElement, v.x, v.y, half, half);
+
+      ctx.strokeStyle = '#283348';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(v.x, v.y, half, half);
+      ctx.fillStyle = 'rgba(11, 14, 20, 0.75)';
+      ctx.fillRect(v.x + 8, v.y + 8, 96, 22);
+      ctx.fillStyle = '#e8eef7';
+      ctx.font = 'bold 11px ui-sans-serif, system-ui, sans-serif';
+      ctx.fillText(v.label, v.x + 14, v.y + 23);
+    }
+
+    // Restore renderer and helpers
+    this.renderer.setPixelRatio(prevPixelRatio);
+    this.renderer.setSize(prevSize.x, prevSize.y, false);
+    this.transformHelper.visible = savedHelperVis;
+    this.pushPull.group.visible = savedPushVis;
+    this.renderer.render(this.scene, this.camera);
+
+    return outCanvas.toDataURL('image/png');
+  }
+
+  dispose() {
+    cancelAnimationFrame(this.rafId);
+    this.resizeObserver.disconnect();
+    this.controls.dispose();
+    this.transformControls.dispose();
+    this.renderer.dispose();
+  }
+}

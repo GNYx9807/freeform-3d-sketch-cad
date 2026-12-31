@@ -1,0 +1,397 @@
+import * as THREE from 'three';
+
+export const PLA_DENSITY_G_CM3 = 1.24;
+
+/**
+ * Welds coincident vertices using an integer spatial hash grid, removes degenerate
+ * triangles, and returns a clean indexed BufferGeometry with position, normal, and uv.
+ */
+export function mergeAndWeld(geometry, tol = 1e-4, options = {}) {
+  const skipAreaFilter = Boolean(options.skipAreaFilter);
+  const posAttr = geometry.getAttribute('position');
+  if (!posAttr || posAttr.count === 0) {
+    return new THREE.BufferGeometry();
+  }
+
+  const invTol = 1 / Math.max(tol, 1e-7);
+  const srcIndex = geometry.getIndex();
+  const triCount = srcIndex ? Math.floor(srcIndex.count / 3) : Math.floor(posAttr.count / 3);
+
+  const vertexMap = new Map();
+  const positions = [];
+  const indices = [];
+
+  const getVertIndex = (srcIdx) => {
+    const x = posAttr.getX(srcIdx);
+    const y = posAttr.getY(srcIdx);
+    const z = posAttr.getZ(srcIdx);
+    const kx = Math.round(x * invTol);
+    const ky = Math.round(y * invTol);
+    const kz = Math.round(z * invTol);
+    const key = `${kx},${ky},${kz}`;
+    let id = vertexMap.get(key);
+    if (id === undefined) {
+      id = positions.length / 3;
+      vertexMap.set(key, id);
+      positions.push(x, y, z);
+    }
+    return id;
+  };
+
+  for (let i = 0; i < triCount; i++) {
+    const i0 = srcIndex ? srcIndex.getX(i * 3) : i * 3;
+    const i1 = srcIndex ? srcIndex.getX(i * 3 + 1) : i * 3 + 1;
+    const i2 = srcIndex ? srcIndex.getX(i * 3 + 2) : i * 3 + 2;
+
+    const a = getVertIndex(i0);
+    const b = getVertIndex(i1);
+    const c = getVertIndex(i2);
+    if (a === b || b === c || c === a) continue;
+
+    if (!skipAreaFilter) {
+      // Skip near-zero area degenerate triangles
+      const ax = positions[a * 3], ay = positions[a * 3 + 1], az = positions[a * 3 + 2];
+      const ux = positions[b * 3] - ax, uy = positions[b * 3 + 1] - ay, uz = positions[b * 3 + 2] - az;
+      const vx = positions[c * 3] - ax, vy = positions[c * 3 + 1] - ay, vz = positions[c * 3 + 2] - az;
+      const cx = uy * vz - uz * vy;
+      const cy = uz * vx - ux * vz;
+      const cz = ux * vy - uy * vx;
+      if (cx * cx + cy * cy + cz * cz < 1e-16) continue;
+    }
+
+    indices.push(a, b, c);
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  out.setIndex(indices);
+  ensureUVAttribute(out);
+  out.computeVertexNormals();
+  out.computeBoundingBox();
+  out.computeBoundingSphere();
+  return out;
+}
+
+/**
+ * Resolves T-junctions created by CSG triangle splitting by subdividing any open edge
+ * that passes through another vertex in the mesh within `tol`.
+ */
+export function resolveTJunctions(geometry, tol = 1e-3, maxPasses = 4) {
+  const posAttr = geometry.getAttribute('position');
+  const idxAttr = geometry.getIndex();
+  if (!posAttr || !idxAttr) return geometry;
+
+  const positions = Array.from(posAttr.array);
+  const vertCount = positions.length / 3;
+  let tris = [];
+  for (let i = 0; i < idxAttr.count; i += 3) {
+    tris.push([idxAttr.getX(i), idxAttr.getX(i + 1), idxAttr.getX(i + 2)]);
+  }
+
+  const tolSq = tol * tol;
+
+  for (let pass = 0; pass < maxPasses; pass++) {
+    // Count undirected edges to focus only on boundary (open) edges
+    const edgeCount = new Map();
+    const keyOf = (u, v) => (u < v ? `${u}_${v}` : `${v}_${u}`);
+    for (const [a, b, c] of tris) {
+      for (const [u, v] of [[a, b], [b, c], [c, a]]) {
+        const k = keyOf(u, v);
+        edgeCount.set(k, (edgeCount.get(k) || 0) + 1);
+      }
+    }
+
+    // Map each open edge key -> sorted array of interior vertices lying on it
+    const edgeSplits = new Map();
+    let anySplit = false;
+
+    for (const [k, count] of edgeCount.entries()) {
+      if (count !== 1) continue;
+      const [uStr, vStr] = k.split('_');
+      const u = Number(uStr);
+      const v = Number(vStr);
+
+      const ax = positions[u * 3], ay = positions[u * 3 + 1], az = positions[u * 3 + 2];
+      const bx = positions[v * 3], by = positions[v * 3 + 1], bz = positions[v * 3 + 2];
+      const ex = bx - ax, ey = by - ay, ez = bz - az;
+      const lenSq = ex * ex + ey * ey + ez * ez;
+      if (lenSq < tolSq) continue;
+
+      const minX = Math.min(ax, bx) - tol, maxX = Math.max(ax, bx) + tol;
+      const minY = Math.min(ay, by) - tol, maxY = Math.max(ay, by) + tol;
+      const minZ = Math.min(az, bz) - tol, maxZ = Math.max(az, bz) + tol;
+
+      const hits = [];
+      for (let w = 0; w < vertCount; w++) {
+        if (w === u || w === v) continue;
+        const px = positions[w * 3], py = positions[w * 3 + 1], pz = positions[w * 3 + 2];
+        if (px < minX || px > maxX || py < minY || py > maxY || pz < minZ || pz > maxZ) continue;
+        const t = ((px - ax) * ex + (py - ay) * ey + (pz - az) * ez) / lenSq;
+        if (t <= 1e-4 || t >= 1 - 1e-4) continue;
+        const dx = ax + t * ex - px;
+        const dy = ay + t * ey - py;
+        const dz = az + t * ez - pz;
+        if (dx * dx + dy * dy + dz * dz <= tolSq) {
+          hits.push({ w, t });
+        }
+      }
+
+      if (hits.length > 0) {
+        hits.sort((p, q) => p.t - q.t);
+        edgeSplits.set(k, { u, v, hits: hits.map((h) => h.w) });
+        anySplit = true;
+      }
+    }
+
+    if (!anySplit) break;
+
+    const getOrderedSplits = (a, b) => {
+      const k = keyOf(a, b);
+      const entry = edgeSplits.get(k);
+      if (!entry) return null;
+      return entry.u === a ? entry.hits : [...entry.hits].reverse();
+    };
+
+    const nextTris = [];
+    for (const [a, b, c] of tris) {
+      const sab = getOrderedSplits(a, b);
+      const sbc = getOrderedSplits(b, c);
+      const sca = getOrderedSplits(c, a);
+      if (!sab && !sbc && !sca) {
+        nextTris.push([a, b, c]);
+        continue;
+      }
+      // Build subdivided boundary polygon and fan-triangulate from the vertex with fewest splits
+      const poly = [];
+      poly.push(a);
+      if (sab) poly.push(...sab);
+      poly.push(b);
+      if (sbc) poly.push(...sbc);
+      poly.push(c);
+      if (sca) poly.push(...sca);
+
+      // Rotate so the fan anchor is an original corner opposite the most split edge
+      let anchorIdx = 0;
+      if (sab && !sbc && !sca) anchorIdx = poly.indexOf(c);
+      else if (sbc && !sab && !sca) anchorIdx = poly.indexOf(a);
+      else if (sca && !sab && !sbc) anchorIdx = poly.indexOf(b);
+
+      const anchor = poly[anchorIdx];
+      for (let i = 1; i < poly.length - 1; i++) {
+        const v1 = poly[(anchorIdx + i) % poly.length];
+        const v2 = poly[(anchorIdx + i + 1) % poly.length];
+        if (anchor !== v1 && v1 !== v2 && v2 !== anchor) {
+          nextTris.push([anchor, v1, v2]);
+        }
+      }
+    }
+    tris = nextTris;
+  }
+
+  const outIndices = [];
+  for (const [a, b, c] of tris) {
+    outIndices.push(a, b, c);
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  out.setIndex(outIndices);
+  ensureUVAttribute(out);
+  out.computeVertexNormals();
+  out.computeBoundingBox();
+  out.computeBoundingSphere();
+  return out;
+}
+
+/**
+ * Ensures geometry has a valid UV attribute (required by three-bvh-csg).
+ */
+export function ensureUVAttribute(geometry) {
+  const pos = geometry.getAttribute('position');
+  if (!pos) return geometry;
+  const uv = geometry.getAttribute('uv');
+  if (uv && uv.count === pos.count) return geometry;
+  const uvs = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    uvs[i * 2] = pos.getX(i) * 0.01;
+    uvs[i * 2 + 1] = pos.getZ(i) * 0.01;
+  }
+  geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  return geometry;
+}
+
+/**
+ * Computes signed volume of a triangle mesh in mm^3.
+ */
+export function computeSignedVolume(geometry) {
+  const pos = geometry.getAttribute('position');
+  if (!pos || pos.count < 3) return 0;
+  const idx = geometry.getIndex();
+  const triCount = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+
+  let vol = 0;
+  for (let i = 0; i < triCount; i++) {
+    const a = idx ? idx.getX(i * 3) : i * 3;
+    const b = idx ? idx.getX(i * 3 + 1) : i * 3 + 1;
+    const c = idx ? idx.getX(i * 3 + 2) : i * 3 + 2;
+
+    const ax = pos.getX(a), ay = pos.getY(a), az = pos.getZ(a);
+    const bx = pos.getX(b), by = pos.getY(b), bz = pos.getZ(b);
+    const cx = pos.getX(c), cy = pos.getY(c), cz = pos.getZ(c);
+
+    vol +=
+      (ax * (by * cz - bz * cy) +
+        ay * (bz * cx - bx * cz) +
+        az * (bx * cy - by * cx)) /
+      6.0;
+  }
+  return vol;
+}
+
+/**
+ * Flips triangle winding if signed volume is negative, ensuring outward normals.
+ */
+export function ensureOutwardNormals(geometry) {
+  const vol = computeSignedVolume(geometry);
+  if (vol < 0) {
+    const idx = geometry.getIndex();
+    if (idx) {
+      for (let i = 0; i < idx.count; i += 3) {
+        const tmp = idx.getX(i + 1);
+        idx.setX(i + 1, idx.getX(i + 2));
+        idx.setX(i + 2, tmp);
+      }
+      idx.needsUpdate = true;
+    } else {
+      const pos = geometry.getAttribute('position');
+      for (let i = 0; i < pos.count; i += 3) {
+        const bx = pos.getX(i + 1), by = pos.getY(i + 1), bz = pos.getZ(i + 1);
+        pos.setXYZ(i + 1, pos.getX(i + 2), pos.getY(i + 2), pos.getZ(i + 2));
+        pos.setXYZ(i + 2, bx, by, bz);
+      }
+      pos.needsUpdate = true;
+    }
+  }
+  geometry.computeVertexNormals();
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * Analyzes mesh manifoldness, watertightness, volume, PLA weight, and mm bounding box.
+ */
+export function analyzeManifold(geometry, tol = 1e-4) {
+  const posAttr = geometry.getAttribute('position');
+  if (!posAttr || posAttr.count === 0) {
+    return {
+      openEdges: 0,
+      nonManifoldEdges: 0,
+      isWatertight: false,
+      triangleCount: 0,
+      signedVolumeMm3: 0,
+      volumeCm3: 0,
+      plaWeightGrams: 0,
+      boundingBox: { width: 0, height: 0, depth: 0, min: [0, 0, 0], max: [0, 0, 0] },
+    };
+  }
+
+  const invTol = 1 / Math.max(tol, 1e-7);
+  const srcIndex = geometry.getIndex();
+  const triCount = srcIndex ? Math.floor(srcIndex.count / 3) : Math.floor(posAttr.count / 3);
+
+  const vertexMap = new Map();
+  const vertIds = new Int32Array(posAttr.count);
+  let nextId = 0;
+
+  for (let i = 0; i < posAttr.count; i++) {
+    const key = `${Math.round(posAttr.getX(i) * invTol)},${Math.round(posAttr.getY(i) * invTol)},${Math.round(posAttr.getZ(i) * invTol)}`;
+    let id = vertexMap.get(key);
+    if (id === undefined) {
+      id = nextId++;
+      vertexMap.set(key, id);
+    }
+    vertIds[i] = id;
+  }
+
+  const edgeCounts = new Map();
+  let validTris = 0;
+
+  const addEdge = (u, v) => {
+    const a = u < v ? u : v;
+    const b = u < v ? v : u;
+    const key = `${a}_${b}`;
+    edgeCounts.set(key, (edgeCounts.get(key) || 0) + 1);
+  };
+
+  for (let i = 0; i < triCount; i++) {
+    const a = vertIds[srcIndex ? srcIndex.getX(i * 3) : i * 3];
+    const b = vertIds[srcIndex ? srcIndex.getX(i * 3 + 1) : i * 3 + 1];
+    const c = vertIds[srcIndex ? srcIndex.getX(i * 3 + 2) : i * 3 + 2];
+    if (a === b || b === c || c === a) continue;
+    validTris++;
+    addEdge(a, b);
+    addEdge(b, c);
+    addEdge(c, a);
+  }
+
+  let openEdges = 0;
+  let nonManifoldEdges = 0;
+  for (const count of edgeCounts.values()) {
+    if (count === 1) openEdges++;
+    else if (count > 2) nonManifoldEdges++;
+  }
+
+  geometry.computeBoundingBox();
+  const bb = geometry.boundingBox;
+  const size = new THREE.Vector3();
+  bb.getSize(size);
+
+  const signedVolumeMm3 = computeSignedVolume(geometry);
+  const absVolMm3 = Math.abs(signedVolumeMm3);
+  const volumeCm3 = absVolMm3 / 1000;
+  const plaWeightGrams = volumeCm3 * PLA_DENSITY_G_CM3;
+
+  return {
+    openEdges,
+    nonManifoldEdges,
+    isWatertight: validTris > 0 && openEdges === 0 && nonManifoldEdges === 0,
+    triangleCount: validTris,
+    signedVolumeMm3,
+    volumeCm3,
+    plaWeightGrams,
+    boundingBox: {
+      width: size.x,
+      height: size.y,
+      depth: size.z,
+      min: [bb.min.x, bb.min.y, bb.min.z],
+      max: [bb.max.x, bb.max.y, bb.max.z],
+    },
+  };
+}
+
+/**
+ * Helper to convert a 2D point on a plane definition into a 3D world point.
+ */
+export function plane2DTo3D(p2, plane) {
+  const o = plane.origin;
+  const u = plane.uAxis;
+  const v = plane.vAxis;
+  return new THREE.Vector3(
+    o.x + u.x * p2.x + v.x * p2.y,
+    o.y + u.y * p2.x + v.y * p2.y,
+    o.z + u.z * p2.x + v.z * p2.y
+  );
+}
+
+/**
+ * Ensures a plane object has orthonormal Vector3 axes.
+ */
+export function normalizePlane(plane) {
+  const origin = new THREE.Vector3(plane.origin.x, plane.origin.y, plane.origin.z);
+  const uAxis = new THREE.Vector3(plane.uAxis.x, plane.uAxis.y, plane.uAxis.z).normalize();
+  const vAxis = new THREE.Vector3(plane.vAxis.x, plane.vAxis.y, plane.vAxis.z).normalize();
+  const normal = new THREE.Vector3().crossVectors(uAxis, vAxis).normalize();
+  // Re-orthogonalize vAxis
+  vAxis.crossVectors(normal, uAxis).normalize();
+  return { origin, uAxis, vAxis, normal };
+}
