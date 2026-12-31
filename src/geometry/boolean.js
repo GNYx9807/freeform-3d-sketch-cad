@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { Brush, Evaluator, ADDITION, SUBTRACTION } from 'three-bvh-csg';
-import { ensureOutwardNormals, ensureUVAttribute, mergeAndWeld, resolveTJunctions } from './manifold.js';
+import { ensureOutwardNormals, ensureUVAttribute, mergeAndWeld, resolveTJunctions, stitchBoundaryMicroGaps } from './manifold.js';
 
 const sharedEvaluator = new Evaluator();
 sharedEvaluator.useGroups = false;
@@ -35,8 +35,9 @@ export function performBoolean(geoA, matrixA, geoB, matrixB, operation = 'union'
 
   const result = sharedEvaluator.evaluate(brushA, brushB, op);
   const welded = mergeAndWeld(result.geometry, 1e-4, { skipAreaFilter: true });
-  const stitched = resolveTJunctions(welded, 2e-3, 8);
-  const finalGeo = mergeAndWeld(stitched, 1e-4, { skipAreaFilter: true });
+  const stitched = resolveTJunctions(welded, 5e-4, 8);
+  const rewelded = mergeAndWeld(stitched, 1e-4, { skipAreaFilter: true });
+  const finalGeo = stitchBoundaryMicroGaps(rewelded, 1e-3, 3);
   ensureOutwardNormals(finalGeo);
 
   prepA.dispose();
@@ -44,6 +45,7 @@ export function performBoolean(geoA, matrixA, geoB, matrixB, operation = 'union'
   result.geometry.dispose();
   welded.dispose();
   stitched.dispose();
+  rewelded.dispose();
 
   return finalGeo;
 }

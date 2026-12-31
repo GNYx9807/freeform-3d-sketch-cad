@@ -203,6 +203,105 @@ export function resolveTJunctions(geometry, tol = 1e-3, maxPasses = 4) {
 }
 
 /**
+ * Stitches sub-micron boundary slits left after CSG splitting by merging pairs of
+ * open-edge vertices closer than `maxGapMm` (midpoint + collapse degenerate tris).
+ */
+export function stitchBoundaryMicroGaps(geometry, maxGapMm = 1e-3, maxPasses = 3) {
+  const posAttr = geometry.getAttribute('position');
+  const idxAttr = geometry.getIndex();
+  if (!posAttr || !idxAttr) return geometry;
+
+  const positions = Array.from(posAttr.array);
+  let tris = [];
+  for (let i = 0; i < idxAttr.count; i += 3) {
+    tris.push([idxAttr.getX(i), idxAttr.getX(i + 1), idxAttr.getX(i + 2)]);
+  }
+
+  const maxGapSq = maxGapMm * maxGapMm;
+  const keyOf = (u, v) => (u < v ? `${u}_${v}` : `${v}_${u}`);
+
+  for (let pass = 0; pass < maxPasses; pass++) {
+    const edgeCount = new Map();
+    for (const [a, b, c] of tris) {
+      for (const [u, v] of [[a, b], [b, c], [c, a]]) {
+        const k = keyOf(u, v);
+        edgeCount.set(k, (edgeCount.get(k) || 0) + 1);
+      }
+    }
+
+    const openVertSet = new Set();
+    for (const [k, count] of edgeCount.entries()) {
+      if (count === 1) {
+        const [uStr, vStr] = k.split('_');
+        openVertSet.add(Number(uStr));
+        openVertSet.add(Number(vStr));
+      }
+    }
+    const openVerts = Array.from(openVertSet);
+    if (openVerts.length < 2) break;
+
+    const parent = new Map();
+    const find = (x) => {
+      let r = x;
+      while (parent.has(r) && parent.get(r) !== r) r = parent.get(r);
+      let c = x;
+      while (parent.has(c) && parent.get(c) !== r) {
+        const n = parent.get(c);
+        parent.set(c, r);
+        c = n;
+      }
+      return r;
+    };
+
+    let mergedAny = false;
+    for (let i = 0; i < openVerts.length; i++) {
+      const u = openVerts[i];
+      const ux = positions[u * 3], uy = positions[u * 3 + 1], uz = positions[u * 3 + 2];
+      for (let j = i + 1; j < openVerts.length; j++) {
+        const v = openVerts[j];
+        const dx = positions[v * 3] - ux;
+        const dy = positions[v * 3 + 1] - uy;
+        const dz = positions[v * 3 + 2] - uz;
+        if (dx * dx + dy * dy + dz * dz < maxGapSq) {
+          const ru = find(u);
+          const rv = find(v);
+          if (ru !== rv) {
+            parent.set(rv, ru);
+            positions[ru * 3] = (positions[ru * 3] + positions[rv * 3]) * 0.5;
+            positions[ru * 3 + 1] = (positions[ru * 3 + 1] + positions[rv * 3 + 1]) * 0.5;
+            positions[ru * 3 + 2] = (positions[ru * 3 + 2] + positions[rv * 3 + 2]) * 0.5;
+            mergedAny = true;
+          }
+        }
+      }
+    }
+
+    if (!mergedAny) break;
+
+    const nextTris = [];
+    for (const [a, b, c] of tris) {
+      const na = find(a);
+      const nb = find(b);
+      const nc = find(c);
+      if (na === nb || nb === nc || nc === na) continue;
+      nextTris.push([na, nb, nc]);
+    }
+    tris = nextTris;
+  }
+
+  const outIndices = [];
+  for (const [a, b, c] of tris) outIndices.push(a, b, c);
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  out.setIndex(outIndices);
+  ensureUVAttribute(out);
+  out.computeVertexNormals();
+  out.computeBoundingBox();
+  out.computeBoundingSphere();
+  return out;
+}
+
+/**
  * Ensures geometry has a valid UV attribute (required by three-bvh-csg).
  */
 export function ensureUVAttribute(geometry) {

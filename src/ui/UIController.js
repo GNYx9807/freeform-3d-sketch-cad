@@ -23,6 +23,24 @@ export class UIController {
     this.bindStaticEvents();
   }
 
+  getFastenerConfig() {
+    return {
+      size: document.getElementById('fastener-size')?.value || 'M3',
+      type: document.getElementById('fastener-type')?.value || 'counterbore',
+      clearance: document.getElementById('fastener-clearance')?.value || 'normal',
+      depthMm: parseFloat(document.getElementById('fastener-depth')?.value || '16'),
+    };
+  }
+
+  toggleFastenerPanel(show) {
+    const panel = document.getElementById('fastener-panel');
+    if (panel) panel.hidden = !show;
+    if (show && this.drawer.classList.contains('collapsed')) {
+      this.drawer.classList.remove('collapsed');
+      document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'true');
+    }
+  }
+
   showToast(msg, duration = 2400) {
     this.toastEl.textContent = msg;
     this.toastEl.classList.add('visible');
@@ -30,6 +48,20 @@ export class UIController {
     this.toastTimer = setTimeout(() => {
       this.toastEl.classList.remove('visible');
     }, duration);
+  }
+
+  showUnitWarning(message) {
+    const banner = document.getElementById('import-unit-banner');
+    const msgEl = document.getElementById('import-unit-msg');
+    if (banner && msgEl) {
+      msgEl.textContent = message;
+      banner.hidden = false;
+    }
+  }
+
+  hideUnitWarning() {
+    const banner = document.getElementById('import-unit-banner');
+    if (banner) banner.hidden = true;
   }
 
   bindStaticEvents() {
@@ -112,6 +144,57 @@ export class UIController {
       if (file) this.app.loadProjectFile(file);
       e.target.value = '';
     });
+
+    // STL / OBJ mesh import button + drag & drop
+    const importInput = document.getElementById('file-import-mesh');
+    document.getElementById('btn-import-mesh').addEventListener('click', () => importInput.click());
+    importInput.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (file) this.app.importMeshFromFile(file, 'mm');
+      e.target.value = '';
+    });
+
+    const stage = document.querySelector('.viewport-stage');
+    const dropOverlay = document.getElementById('drop-overlay');
+    let dragDepth = 0;
+    stage.addEventListener('dragenter', (e) => {
+      e.preventDefault();
+      dragDepth++;
+      dropOverlay.hidden = false;
+    });
+    stage.addEventListener('dragover', (e) => {
+      e.preventDefault();
+    });
+    stage.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) dropOverlay.hidden = true;
+    });
+    stage.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      dropOverlay.hidden = true;
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      const ext = file.name.split('.').pop()?.toLowerCase();
+      if (ext === 'stl' || ext === 'obj') {
+        this.app.importMeshFromFile(file, 'mm');
+      } else if (ext === 'json') {
+        this.app.loadProjectFile(file);
+      } else {
+        this.showToast(`Unsupported file ".${ext}". Drop .STL, .OBJ, or .JSON.`);
+      }
+    });
+
+    // Unit scale warning banner
+    document.querySelectorAll('[data-rescale]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const factor = Number(btn.dataset.rescale);
+        this.app.rescaleLastImported(factor);
+      });
+    });
+    document.getElementById('btn-dismiss-unit').addEventListener('click', () => {
+      this.hideUnitWarning();
+    });
     document.getElementById('btn-export-stl').addEventListener('click', () => this.app.exportSTL());
     document.getElementById('btn-export-3mf').addEventListener('click', () => this.app.export3MF());
     document.getElementById('btn-export-glb').addEventListener('click', () => this.app.exportGLB());
@@ -119,6 +202,14 @@ export class UIController {
     document.getElementById('btn-toggle-inspector').addEventListener('click', (e) => {
       const collapsed = this.drawer.classList.toggle('collapsed');
       e.currentTarget.setAttribute('aria-pressed', String(!collapsed));
+    });
+
+    // Fastener library controls
+    document.getElementById('btn-add-fastener')?.addEventListener('click', () => {
+      this.app.addFastenerCutter(this.getFastenerConfig());
+    });
+    document.getElementById('btn-sub-fastener')?.addEventListener('click', () => {
+      this.app.subtractSelectedFastener();
     });
 
     // AI Cleanup panel controls
@@ -153,6 +244,26 @@ export class UIController {
         errEl.hidden = false;
       }
     });
+
+    // Measure Tool -> Scale-to-Measure controls
+    const scaleBtn = document.getElementById('btn-measure-scale');
+    const targetMmInput = document.getElementById('measure-target-mm');
+    const scaleModeSelect = document.getElementById('measure-scale-mode');
+    const triggerMeasureScale = () => {
+      const val = parseFloat(targetMmInput?.value);
+      if (Number.isFinite(val) && val > 0.1) {
+        this.app.scaleSelectedToMeasure(val, scaleModeSelect?.value || 'uniform');
+      }
+    };
+    scaleBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      triggerMeasureScale();
+    });
+    targetMmInput?.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') triggerMeasureScale();
+    });
+    document.getElementById('measure-label')?.addEventListener('pointerdown', (e) => e.stopPropagation());
 
     document.getElementById('btn-duplicate').addEventListener('click', () => this.app.duplicateSelected());
     document.getElementById('btn-delete').addEventListener('click', () => this.app.deleteSelected());
@@ -452,26 +563,63 @@ export class UIController {
     nameRow.append(lbl, inp);
     this.inspectorContent.appendChild(nameRow);
 
-    // Editable mm bounding box dimensions via scale
+    // Editable anchored W x H x D mm dimensions with Aspect Lock
     solid.geometry.computeBoundingBox();
     const size = solid.geometry.boundingBox.getSize(new THREE.Vector3());
     const w = Math.max(0.1, (size.x || 1) * solid.scale.x);
     const h = Math.max(0.1, (size.y || 1) * solid.scale.y);
     const d = Math.max(0.1, (size.z || 1) * solid.scale.z);
 
+    let anchorMode = this.app.state.resizeAnchor || 'center';
+    let aspectLock = Boolean(this.app.state.aspectLock);
+
+    const optRow = document.createElement('div');
+    optRow.className = 'field-row';
+    const anchorSel = document.createElement('select');
+    anchorSel.ariaLabel = 'Resize anchor';
+    anchorSel.innerHTML =
+      `<option value="center">Anchor: Center</option>` +
+      `<option value="minX">Anchor: Min X</option>` +
+      `<option value="maxX">Anchor: Max X</option>` +
+      `<option value="minY">Anchor: Min Y</option>` +
+      `<option value="maxY">Anchor: Max Y</option>` +
+      `<option value="minZ">Anchor: Min Z</option>` +
+      `<option value="maxZ">Anchor: Max Z</option>`;
+    anchorSel.value = anchorMode;
+    anchorSel.addEventListener('change', (e) => {
+      anchorMode = e.target.value;
+      this.app.state.resizeAnchor = anchorMode;
+    });
+
+    const lockBtn = document.createElement('button');
+    lockBtn.type = 'button';
+    lockBtn.id = 'btn-aspect-lock';
+    lockBtn.className = 'xs-btn';
+    lockBtn.textContent = aspectLock ? 'Lock ON' : 'Lock OFF';
+    lockBtn.setAttribute('aria-pressed', String(aspectLock));
+    lockBtn.title = 'Lock proportional aspect ratio when resizing W/H/D';
+    lockBtn.addEventListener('click', () => {
+      aspectLock = !aspectLock;
+      this.app.state.aspectLock = aspectLock;
+      lockBtn.textContent = aspectLock ? 'Lock ON' : 'Lock OFF';
+      lockBtn.setAttribute('aria-pressed', String(aspectLock));
+    });
+    optRow.append(anchorSel, lockBtn);
+    this.inspectorContent.appendChild(optRow);
+
     this.inspectorContent.appendChild(
-      this.makeNumberRow('Width X (mm)', Number(w.toFixed(1)), 1, 1000, 1, (v) => {
-        if (size.x > 0.01) this.app.setSolidScaleAxis(solid.id, 'x', v / size.x);
+      this.makeNumberRow('Width X (mm)', Number(w.toFixed(1)), 1, 2000, 1, (v) => {
+        this.app.setSolidDimensionAnchored(solid.id, 'x', v, anchorMode, aspectLock);
       })
     );
     this.inspectorContent.appendChild(
-      this.makeNumberRow('Height Y (mm)', Number(h.toFixed(1)), 1, 1000, 1, (v) => {
-        if (size.y > 0.01) this.app.setSolidScaleAxis(solid.id, 'y', v / size.y);
+      this.makeNumberRow('Height Y (mm)', Number(h.toFixed(1)), 1, 2000, 1, (v) => {
+        this.app.setSolidDimensionAnchored(solid.id, 'y', v, anchorMode, aspectLock);
       })
     );
     this.inspectorContent.appendChild(
-      this.makeNumberRow('Depth Z (mm)', Number(d.toFixed(1)), 1, 1000, 1, (v) => {
-        if (size.z > 0.01) this.app.setSolidScaleAxis(solid.id, 'z', v / size.z);
+      this.makeNumberRow('Depth Z (mm)', Number(d.toFixed(1)), 1, 2000, 1, (v) => {
+        this.app.setSolidDimensionAnchored(solid.id, 'z', v, anchorMode, aspectLock);
       })
     );
 
@@ -521,6 +669,96 @@ export class UIController {
     bedBtn.addEventListener('click', () => this.app.dropSelectedToBed());
     solidActions.append(shellBtn, bedBtn);
     this.inspectorContent.appendChild(solidActions);
+
+    // Pattern / Array controls
+    const hrArr = document.createElement('hr');
+    hrArr.className = 'inspector-divider';
+    this.inspectorContent.appendChild(hrArr);
+
+    const arrBox = document.createElement('div');
+    arrBox.className = 'array-box';
+    let arrKind = 'linear';
+    let arrAxis = 'x';
+    let arrCount = 3;
+    let arrSpacing = 25;
+    let arrRadius = 30;
+    let arrAngle = 360;
+    let arrMerge = false;
+
+    const arrHeader = document.createElement('div');
+    arrHeader.className = 'segmented';
+    const linBtn = document.createElement('button');
+    linBtn.type = 'button';
+    linBtn.textContent = 'Linear Array';
+    linBtn.setAttribute('aria-pressed', 'true');
+    const cirBtn = document.createElement('button');
+    cirBtn.type = 'button';
+    cirBtn.textContent = 'Circular Array';
+    cirBtn.setAttribute('aria-pressed', 'false');
+    arrHeader.append(linBtn, cirBtn);
+
+    const axisRow = document.createElement('div');
+    axisRow.className = 'field-row';
+    const axisLbl = document.createElement('label');
+    axisLbl.textContent = 'Axis';
+    const axisSel = document.createElement('select');
+    axisSel.innerHTML = `<option value="x">X</option><option value="y">Y</option><option value="z">Z</option>`;
+    axisSel.value = arrAxis;
+    axisSel.addEventListener('change', (e) => { arrAxis = e.target.value; });
+    axisRow.append(axisLbl, axisSel);
+
+    const countRow = this.makeNumberRow('Count', arrCount, 2, 24, 1, (v) => { arrCount = v; }, false);
+    const spaceRow = this.makeNumberRow('Spacing (mm)', arrSpacing, -200, 200, 1, (v) => { arrSpacing = v; }, false);
+    const radRow = this.makeNumberRow('Radius (mm)', arrRadius, 1, 200, 1, (v) => { arrRadius = v; }, false);
+    const angRow = this.makeNumberRow('Angle (°)', arrAngle, 30, 360, 15, (v) => { arrAngle = v; }, false);
+    radRow.hidden = true;
+    angRow.hidden = true;
+
+    const mergeLbl = document.createElement('label');
+    mergeLbl.className = 'checkbox-row';
+    const mergeCb = document.createElement('input');
+    mergeCb.type = 'checkbox';
+    mergeCb.addEventListener('change', () => { arrMerge = mergeCb.checked; });
+    mergeLbl.append(mergeCb, document.createTextNode('Merge copies into one solid'));
+
+    const applyArrBtn = document.createElement('button');
+    applyArrBtn.type = 'button';
+    applyArrBtn.textContent = 'Apply Array';
+    applyArrBtn.addEventListener('click', () => {
+      this.app.applyArrayToSolid(solid, {
+        kind: arrKind,
+        axis: arrAxis,
+        count: arrCount,
+        spacingMm: arrSpacing,
+        radiusMm: arrRadius,
+        totalAngleDeg: arrAngle,
+        merge: arrMerge,
+      });
+    });
+
+    linBtn.addEventListener('click', () => {
+      arrKind = 'linear';
+      linBtn.setAttribute('aria-pressed', 'true');
+      cirBtn.setAttribute('aria-pressed', 'false');
+      spaceRow.hidden = false;
+      radRow.hidden = true;
+      angRow.hidden = true;
+      axisSel.value = 'x';
+      arrAxis = 'x';
+    });
+    cirBtn.addEventListener('click', () => {
+      arrKind = 'circular';
+      cirBtn.setAttribute('aria-pressed', 'true');
+      linBtn.setAttribute('aria-pressed', 'false');
+      spaceRow.hidden = true;
+      radRow.hidden = false;
+      angRow.hidden = false;
+      axisSel.value = 'y';
+      arrAxis = 'y';
+    });
+
+    arrBox.append(arrHeader, axisRow, countRow, spaceRow, radRow, angRow, mergeLbl, applyArrBtn);
+    this.inspectorContent.appendChild(arrBox);
 
     const hint = document.createElement('p');
     hint.className = 'empty-note';

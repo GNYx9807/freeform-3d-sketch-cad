@@ -12,6 +12,10 @@ import { createShellGeometry } from './geometry/shell.js';
 import { applyLayFlatToSolid, dropSolidToBed, alignSolids } from './geometry/layFlat.js';
 import { buildBinarySTL, exportGLB, downloadArrayBuffer } from './geometry/export.js';
 import { build3MF } from './geometry/export3mf.js';
+import { importMeshFile, parseSTLBuffer, parseOBJText } from './geometry/importMesh.js';
+import { resizeSketchToDimension, resizeSolidAnchored, scaleSolidToMeasuredDistance } from './geometry/dimensions.js';
+import { createLinearArray, createCircularArray } from './geometry/array.js';
+import { createFastenerCutterGeometry, orientGeometryToSurface, getFastenerDimensions } from './geometry/fasteners.js';
 import { buildAIContextPrompt } from './ai/designSchema.js';
 import { reconstructDesign } from './ai/reconstructor.js';
 import { McpBridgeClient } from './bridge/mcpClient.js';
@@ -37,6 +41,7 @@ class SketchCADApp {
         this.state.pushHistory();
         this.refreshUI();
       },
+      onCommitSketchDimension: (id, v1, field, v2) => this.resizeSelectedSketchDimension(id, v1, field, v2),
     });
 
     this.inputRouter = new InputRouter(canvas, this.sceneMgr.camera, this.sceneMgr.controls, this.sceneMgr.workplane, {
@@ -51,14 +56,21 @@ class SketchCADApp {
       onStrokeStart: (hitPt, plane) => {
         this.sceneMgr.updateLiveStroke([this.sceneMgr.workplane.projectPointTo2D(hitPt, plane)], plane);
       },
-      onStrokeUpdate: (pts2D, plane) => {
+      onStrokeUpdate: (pts2D, plane, clientX, clientY) => {
         this.sceneMgr.updateLiveStroke(pts2D, plane);
+        if (typeof clientX === 'number') {
+          this.sceneMgr.liveDim.updateCursor(pts2D, clientX, clientY);
+        }
       },
       onStrokeEnd: (rawPts2D, plane) => {
         this.sceneMgr.clearLiveStroke();
+        this.sceneMgr.liveDim.hideCursor();
         this.createSketchFromStroke(rawPts2D, plane);
       },
-      onStrokeCancel: () => this.sceneMgr.clearLiveStroke(),
+      onStrokeCancel: () => {
+        this.sceneMgr.clearLiveStroke();
+        this.sceneMgr.liveDim.hideCursor();
+      },
       onClickSelect: (ndc, event) => {
         if (this.state.tool === 'layflat') {
           this.layFlatAtClick(ndc);
@@ -67,6 +79,13 @@ class SketchCADApp {
         if (this.state.tool === 'measure') {
           this.measureAtClick(ndc);
           return;
+        }
+        if (this.state.tool === 'fastener') {
+          const hit = this.sceneMgr.pickSurfaceHit(ndc);
+          if (hit) {
+            this.addFastenerCutter(this.ui.getFastenerConfig(), hit);
+            return;
+          }
         }
         const hit = this.sceneMgr.pickObject(ndc);
         if (hit) {
@@ -426,6 +445,13 @@ class SketchCADApp {
       this.ui.showToast('Measure active: click two points/vertices to measure in mm.');
       return;
     }
+    if (tool === 'fastener') {
+      this.state.tool = 'fastener';
+      this.ui.toggleFastenerPanel(true);
+      this.refreshUI();
+      this.ui.showToast('Fasteners active: click a solid face to place cutter, or use Add Cutter.');
+      return;
+    }
 
     if (tool !== 'measure') {
       this.sceneMgr.measureTool.clear();
@@ -497,6 +523,124 @@ class SketchCADApp {
     this.state.pushHistory();
     this.refreshUI();
     this.ui.showToast(`Aligned ${solids.length} solids on ${axis.toUpperCase()} axis.`);
+  }
+
+  applyArrayToSolid(solid, config = {}) {
+    if (!solid) return null;
+    try {
+      const mat = new THREE.Matrix4().compose(
+        solid.position,
+        new THREE.Quaternion().setFromEuler(solid.rotation),
+        solid.scale
+      );
+      const baseGeo = solid.geometry.clone();
+      baseGeo.applyMatrix4(mat);
+
+      const res = config.kind === 'circular'
+        ? createCircularArray(baseGeo, config)
+        : createLinearArray(baseGeo, config);
+      baseGeo.dispose();
+
+      if (config.merge && res.merged) {
+        solid.geometry.dispose();
+        solid.geometry = res.merged;
+        solid.position.set(0, 0, 0);
+        solid.rotation.set(0, 0, 0);
+        solid.scale.set(1, 1, 1);
+        solid.kind = 'array';
+        this.state.selectedIds = [solid.id];
+        this.state.pushHistory();
+        this.refreshUI();
+        this.ui.showToast(`Created merged ${config.kind} array (${res.count}×).`);
+        return [solid.id];
+      }
+
+      const createdIds = [solid.id];
+      for (let i = 1; i < res.geometries.length; i++) {
+        const copy = this.createSolidRecord(`${solid.name} [${i + 1}]`, 'array', res.geometries[i], { arrayKind: config.kind });
+        this.state.solids.set(copy.id, copy);
+        createdIds.push(copy.id);
+      }
+      if (res.geometries[0]) res.geometries[0].dispose();
+      this.state.selectedIds = createdIds;
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Created ${config.kind} array (${res.count} solids).`);
+      return createdIds;
+    } catch (err) {
+      this.ui.showToast(`Array failed: ${err.message}`);
+      return null;
+    }
+  }
+
+  addFastenerCutter(config = {}, surfaceHit = null) {
+    try {
+      const rawGeo = createFastenerCutterGeometry(config);
+      const dims = getFastenerDimensions(config.size, config.clearance);
+      let geo = rawGeo;
+      if (surfaceHit) {
+        geo = orientGeometryToSurface(rawGeo, surfaceHit.point, surfaceHit.faceNormalWorld);
+        rawGeo.dispose();
+      } else {
+        geo.translate(0, 14, 0);
+      }
+      const label = `${dims.size} ${config.type} Cutter`;
+      const solid = this.createSolidRecord(label, 'fastener', geo, {
+        ...config,
+        targetId: surfaceHit?.id || null,
+        isFastenerCutter: true,
+      });
+      this.state.solids.set(solid.id, solid);
+      this.state.selectedIds = [solid.id];
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Placed ${label} (Ø${dims.holeDia} mm). Click Subtract Cut to carve.`);
+      return solid;
+    } catch (err) {
+      this.ui.showToast(`Fastener failed: ${err.message}`);
+      return null;
+    }
+  }
+
+  subtractSelectedFastener() {
+    const cutter = this.state.selectedIds
+      .map((id) => this.state.solids.get(id))
+      .find((s) => s?.meta?.isFastenerCutter || s?.kind === 'fastener');
+    if (!cutter) {
+      this.ui.showToast('Select a fastener cutter first.');
+      return null;
+    }
+
+    let target = cutter.meta?.targetId ? this.state.solids.get(cutter.meta.targetId) : null;
+    if (!target || target.id === cutter.id) {
+      target = Array.from(this.state.solids.values()).find((s) => s.id !== cutter.id && s.visible && !s.meta?.isFastenerCutter);
+    }
+    if (!target) {
+      this.ui.showToast('No target solid found to subtract from.');
+      return null;
+    }
+
+    try {
+      const matA = new THREE.Matrix4().compose(target.position, new THREE.Quaternion().setFromEuler(target.rotation), target.scale);
+      const matB = new THREE.Matrix4().compose(cutter.position, new THREE.Quaternion().setFromEuler(cutter.rotation), cutter.scale);
+      const resultGeo = performBoolean(target.geometry, matA, cutter.geometry, matB, 'subtract');
+      target.geometry.dispose();
+      target.geometry = resultGeo;
+      target.position.set(0, 0, 0);
+      target.rotation.set(0, 0, 0);
+      target.scale.set(1, 1, 1);
+
+      cutter.geometry.dispose();
+      this.state.solids.delete(cutter.id);
+      this.state.selectedIds = [target.id];
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Subtracted ${cutter.name} from "${target.name}".`);
+      return target;
+    } catch (err) {
+      this.ui.showToast(`Subtract failed: ${err.message}`);
+      return null;
+    }
   }
 
   setTransformMode(mode) {
@@ -574,6 +718,61 @@ class SketchCADApp {
     solid.scale[axis] = Math.max(0.05, value);
     this.state.pushHistory();
     this.refreshUI();
+  }
+
+  resizeSelectedSketchDimension(id, v1, field = 'primary', v2 = null) {
+    const sk = this.state.sketches.get(id);
+    if (!sk) return false;
+    const ok = resizeSketchToDimension(sk, v1, field);
+    if (sk.type === 'rectangle' && Number.isFinite(v2) && v2 > 0.1) {
+      resizeSketchToDimension(sk, v2, 'height');
+    }
+    if (ok) {
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(
+        sk.type === 'rectangle' && Number.isFinite(v2)
+          ? `Resized to ${v1} × ${v2} mm`
+          : `Resized to ${v1} mm`
+      );
+    }
+    return ok;
+  }
+
+  setSolidDimensionAnchored(id, axis, targetMm, anchor = 'center', aspectLock = false) {
+    const solid = this.state.solids.get(id);
+    if (!solid) return null;
+    const bb = resizeSolidAnchored(solid, axis, targetMm, { anchor, aspectLock });
+    if (bb) {
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Resized ${axis.toUpperCase()} to ${targetMm} mm (${anchor}).`);
+    }
+    return bb;
+  }
+
+  scaleSelectedToMeasure(targetMm, mode = 'uniform') {
+    const mt = this.sceneMgr.measureTool;
+    if (!mt.pointA || !mt.pointB) {
+      this.ui.showToast('Measure two points first.');
+      return null;
+    }
+    const solidId = this.state.selectedIds.find((id) => this.state.solids.has(id)) ||
+      Array.from(this.state.solids.keys())[0];
+    if (!solidId) {
+      this.ui.showToast('No solid available to scale.');
+      return null;
+    }
+    const solid = this.state.solids.get(solidId);
+    const res = scaleSolidToMeasuredDistance(solid, mt.pointA, mt.pointB, targetMm, mode);
+    if (res) {
+      mt.clear();
+      this.state.selectedIds = [solid.id];
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Scaled "${solid.name}" to ${targetMm} mm (×${res.ratio.toFixed(3)}).`);
+    }
+    return res;
   }
 
   duplicateSelected() {
@@ -731,6 +930,72 @@ class SketchCADApp {
     } catch (err) {
       this.ui.showToast(`Load failed: ${err.message}`);
     }
+  }
+
+  async importMeshFromFile(file, unit = 'mm') {
+    try {
+      const res = await importMeshFile(file, { unit, centerXZ: true, dropToBed: true });
+      const solid = this.createSolidRecord(res.name, 'imported', res.geometry, {
+        sourceFile: res.sourceFile,
+        format: res.format,
+        unit: res.unit,
+      });
+      this.state.solids.set(solid.id, solid);
+      this.state.selectedIds = [solid.id];
+      this.lastImportedId = solid.id;
+      this.state.pushHistory();
+      this.refreshUI();
+      if (res.scaleWarning) {
+        this.ui.showUnitWarning(res.scaleWarning.message);
+      } else {
+        this.ui.hideUnitWarning();
+      }
+      const wt = res.analysis.isWatertight ? 'watertight' : `${res.analysis.openEdges} open edges`;
+      this.ui.showToast(`Imported ${res.sourceFile} (${wt}, dropped to Y=0).`);
+      return solid;
+    } catch (err) {
+      this.ui.showToast(`Import failed: ${err.message}`);
+      return null;
+    }
+  }
+
+  importMeshFromBuffer(name, format, data, unit = 'mm') {
+    const res = format === 'obj'
+      ? parseOBJText(data, { unit, centerXZ: true, dropToBed: true })
+      : parseSTLBuffer(data, { unit, centerXZ: true, dropToBed: true });
+    const solid = this.createSolidRecord(name, 'imported', res.geometry, {
+      sourceFile: `${name}.${format}`,
+      format,
+      unit: res.unit,
+    });
+    this.state.solids.set(solid.id, solid);
+    this.state.selectedIds = [solid.id];
+    this.lastImportedId = solid.id;
+    this.state.pushHistory();
+    this.refreshUI();
+    if (res.scaleWarning) {
+      this.ui.showUnitWarning(res.scaleWarning.message);
+    } else {
+      this.ui.hideUnitWarning();
+    }
+    return { solid, analysis: res.analysis, scaleWarning: res.scaleWarning };
+  }
+
+  rescaleLastImported(factor) {
+    const id = this.lastImportedId && this.state.solids.has(this.lastImportedId)
+      ? this.lastImportedId
+      : this.state.selectedIds.find((sid) => this.state.solids.has(sid));
+    if (!id || !Number.isFinite(factor) || factor <= 0) return;
+    const solid = this.state.solids.get(id);
+    solid.geometry.scale(factor, factor, factor);
+    solid.geometry.computeVertexNormals();
+    solid.geometry.computeBoundingBox();
+    solid.geometry.computeBoundingSphere();
+    dropSolidToBed(solid);
+    this.ui.hideUnitWarning();
+    this.state.pushHistory();
+    this.refreshUI();
+    this.ui.showToast(`Rescaled "${solid.name}" by ×${factor}.`);
   }
 
   exportSTL() {

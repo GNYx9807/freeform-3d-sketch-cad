@@ -151,7 +151,7 @@ export class InputRouter {
     const last = this.rawPoints2D[this.rawPoints2D.length - 1];
     if (!last || Math.hypot(p2.x - last.x, p2.y - last.y) >= 0.6) {
       this.rawPoints2D.push(p2);
-      this.cb.onStrokeUpdate?.(this.rawPoints2D, this.strokePlane);
+      this.cb.onStrokeUpdate?.(this.rawPoints2D, this.strokePlane, event.clientX, event.clientY);
     }
   }
 

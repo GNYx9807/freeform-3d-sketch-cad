@@ -96,6 +96,8 @@
           <button type="button" class="top-btn" id="btn-save-json" title="Save project (.json)">Save</button>
           <button type="button" class="top-btn" id="btn-load-json" title="Load project (.json)">Load</button>
           <input type="file" id="file-load-json" accept=".json,application/json" hidden />
+          <button type="button" class="top-btn" id="btn-import-mesh" title="Import .STL or .OBJ mesh for remixing">Import</button>
+          <input type="file" id="file-import-mesh" accept=".stl,.obj" hidden />
           <button type="button" class="top-btn accent" id="btn-export-stl" title="Export visible solids as Binary STL (mm)">.STL</button>
           <button type="button" class="top-btn" id="btn-export-3mf" title="Export visible solids as multi-part 3MF (mm)">.3MF</button>
           <button type="button" class="top-btn" id="btn-export-glb" title="Export visible solids as GLB">.GLB</button>
@@ -148,6 +150,10 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 16L16 4l4 4L8 20z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 11l2 2m1-4l2 2m-8 3l2 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
               <span>Measure</span>
             </button>
+            <button type="button" class="tool-btn" data-tool="fastener" aria-pressed="false" aria-label="Fasteners" title="Metric Screw & Nut Trap Library (M2-M5)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,3 19,7 19,17 12,21 5,17 5,7" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+              <span>Bolts</span>
+            </button>
           </div>
 
           <span role="separator" aria-orientation="horizontal"></span>
@@ -190,6 +196,47 @@
             <div id="inspector-content" class="inspector-content">
               <p class="empty-note">Select a sketch or solid, or draw directly on the 3D plane.</p>
             </div>
+          </section>
+
+          <section id="fastener-panel" class="panel-section fastener-section" hidden>
+            <div class="section-header">
+              <h2>Fasteners (M2–M5)</h2>
+            </div>
+            <div class="field-row">
+              <label for="fastener-size">Size</label>
+              <select id="fastener-size">
+                <option value="M2">M2</option>
+                <option value="M3" selected>M3</option>
+                <option value="M4">M4</option>
+                <option value="M5">M5</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="fastener-type">Type</label>
+              <select id="fastener-type">
+                <option value="through">Through Hole</option>
+                <option value="counterbore" selected>Counterbore</option>
+                <option value="countersink">Countersink</option>
+                <option value="hexNutTrap">Hex Nut Trap</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="fastener-clearance">Clearance</label>
+              <select id="fastener-clearance">
+                <option value="tight">Tight (+0.15 mm)</option>
+                <option value="normal" selected>Normal (+0.25 mm)</option>
+                <option value="loose">Loose (+0.35 mm)</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="fastener-depth">Depth (mm)</label>
+              <input type="number" id="fastener-depth" value="16" min="3" max="120" step="1" />
+            </div>
+            <div class="action-stack">
+              <button type="button" class="primary-action" id="btn-add-fastener">Add Cutter</button>
+              <button type="button" id="btn-sub-fastener">Subtract Cut</button>
+            </div>
+            <p class="empty-note">Tip: With Bolts tool active, click any solid face to place &amp; orient the cutter automatically.</p>
           </section>
 
           <section id="ai-cleanup-panel" class="panel-section ai-section" hidden>
@@ -235,7 +282,37 @@
           </section>
         </aside>
 
-        <div id="measure-label" class="measure-label" hidden></div>
+        <div id="live-cursor-dim" class="live-cursor-dim" hidden></div>
+        <div id="sketch-dim-badge" class="sketch-dim-badge" role="button" tabindex="0" hidden></div>
+
+        <div id="measure-label" class="measure-label" hidden>
+          <span id="measure-dist-text"></span>
+          <div class="measure-scale-row">
+            <input type="number" id="measure-target-mm" step="0.1" min="0.5" max="2000" aria-label="Target distance in mm" title="Set exact distance (mm)" />
+            <select id="measure-scale-mode" aria-label="Scale mode">
+              <option value="uniform">Uniform</option>
+              <option value="axis">Axis</option>
+            </select>
+            <button type="button" class="xs-btn primary-action" id="btn-measure-scale">Set</button>
+          </div>
+        </div>
+
+        <div id="drop-overlay" class="drop-overlay" hidden>
+          <div class="drop-card">
+            <strong>Drop .STL or .OBJ to Import</strong>
+            <span>Auto-welded, normalized &amp; dropped to Y=0 bed</span>
+          </div>
+        </div>
+
+        <div id="import-unit-banner" class="import-unit-banner" hidden>
+          <span id="import-unit-msg"></span>
+          <div class="unit-btn-row">
+            <button type="button" class="xs-btn" data-rescale="10" title="Scale cm to mm">×10</button>
+            <button type="button" class="xs-btn" data-rescale="25.4" title="Scale inches to mm">×25.4</button>
+            <button type="button" class="xs-btn" data-rescale="0.1" title="Scale down by 10x">×0.1</button>
+            <button type="button" class="xs-btn" id="btn-dismiss-unit">Dismiss</button>
+          </div>
+        </div>
 
         <div id="status-toast" class="status-toast" role="status" aria-live="polite"></div>
       </main>

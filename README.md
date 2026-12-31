@@ -26,9 +26,12 @@ All generated solids maintain millimeter scale and outward-facing watertight top
 - **Tube / Sweep (`T`):** Converts open or closed 3D curves into watertight circular or square tubes with Bishop frames.
 - **Loft (`L`):** Resamples and aligns 2+ closed sketches into a smooth capped watertight body.
 - **Mirror (`X / Y / Z`):** Live mirror planes with optional Boolean merge.
+- **Linear & Circular Array:** Repeat any solid along `X / Y / Z` or radially around an axis (`360°` or partial arc) as separate solids or merged into one watertight body.
+- **Metric Fasteners (`M2–M5`):** Built-in watertight cutters for **Through Hole**, **Counterbore**, **Countersink**, and **Hex Nut Trap** with **Tight (`+0.15 mm`)**, **Normal (`+0.25 mm`)**, and **Loose (`+0.35 mm`)** 3D-print clearances, surface-normal placement, and one-click Boolean subtract.
 - **Shell / Hollow:** Hollows any selected solid with configurable wall thickness (`mm`) and open face (`Top`, `Bottom`, `Front`, `Back`, `Left`, `Right`, or closed `None`).
 - **Lay Flat (`F`) & Drop to Bed:** Click any face to rotate it flat onto `Y = 0`; multi-select solids to align centers on `X / Y / Z`.
-- **Live Measure Tool (`M`):** Click 2 points (with 3 mm vertex snap) to display distance and `ΔX · ΔY · ΔZ` in mm.
+- **Precision Dimensions:** Live cursor mm readout while sketching, clickable sketch badges to type exact mm (anchored start/edge), **Anchored `W × H × D`** (`Center / Min / Max` + `Aspect Lock`), and **`Scale-to-Measure`** directly from the Measure Tool (`M`).
+- **STL / OBJ Import & Remix:** Drag & drop or click **`Import`** to load `.stl` / `.obj` meshes, auto-welded, outward-normal checked, dropped to `Y = 0`, with unit scale warnings (`×10`, `×25.4`, `×0.1`) for instant CSG remixing.
 - **Shading & Print Analysis:** `CAD Shaded`, `Matte Clay`, `Wireframe`, and **`Overhang Check`** (>45° downward surfaces highlighted in red), plus real-time bounding box, triangle count, volume (`cm³`), PLA weight (`1.24 g/cm³`), and Watertight status.
 - **Export & Save:** Binary **`.STL`**, multi-part **`.3MF`** (zero-dependency ZIP/XML, Z-up, Bambu Studio / PrusaSlicer compatible), **`.GLB`**, and **`.json`** project save/load with 30-step Undo/Redo.
 

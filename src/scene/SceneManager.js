@@ -6,6 +6,7 @@ import { getSolidMaterial } from '../geometry/materials.js';
 import { WorkplaneManager } from '../interaction/workplane.js';
 import { PushPullHandle } from '../interaction/pushPullHandle.js';
 import { MeasureTool } from '../interaction/measureTool.js';
+import { LiveDimensionOverlay } from '../interaction/liveDimension.js';
 
 export class SceneManager {
   constructor(canvas, callbacks) {
@@ -75,6 +76,9 @@ export class SceneManager {
       onCommit: (sketch, height) => this.cb.onPushPullCommit?.(sketch, height),
     });
     this.measureTool = new MeasureTool(this.scene, this.camera, document.getElementById('measure-label'));
+    this.liveDim = new LiveDimensionOverlay(this.camera, canvas, {
+      onCommitDimension: (id, v1, field, v2) => this.cb.onCommitSketchDimension?.(id, v1, field, v2),
+    });
 
     // Mirror plane indicators
     this.mirrorPlanes = {
@@ -146,6 +150,7 @@ export class SceneManager {
       this.cb.onWorkplaneChange?.(this.workplane.getActivePlane().label);
     }
     this.measureTool.updateLabelPosition(this.canvas);
+    this.liveDim.updatePosition();
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -270,9 +275,12 @@ export class SceneManager {
 
   syncPushPullHandle(sketchesMap, selectedIds) {
     if (selectedIds.length === 1 && sketchesMap.has(selectedIds[0])) {
-      this.pushPull.attachToSketch(sketchesMap.get(selectedIds[0]));
+      const sk = sketchesMap.get(selectedIds[0]);
+      this.pushPull.attachToSketch(sk);
+      this.liveDim.attachToSketch(sk);
     } else {
       this.pushPull.attachToSketch(null);
+      this.liveDim.attachToSketch(null);
     }
   }
 

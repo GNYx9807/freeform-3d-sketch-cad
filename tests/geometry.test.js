@@ -16,6 +16,10 @@ import { build3MF, readZipEntries } from '../src/geometry/export3mf.js';
 import { validateDesignPayload } from '../src/ai/designSchema.js';
 import { reconstructDesign } from '../src/ai/reconstructor.js';
 import { createMcpHandler, MCP_TOOLS } from '../mcp/server.js';
+import { parseSTLBuffer, parseOBJText } from '../src/geometry/importMesh.js';
+import { resizeSketchToDimension, resizeSolidAnchored, scaleSolidToMeasuredDistance } from '../src/geometry/dimensions.js';
+import { createLinearArray, createCircularArray } from '../src/geometry/array.js';
+import { createFastenerCutterGeometry, getFastenerDimensions, orientGeometryToSurface } from '../src/geometry/fasteners.js';
 
 const XZ_PLANE = {
   origin: new THREE.Vector3(0, 0, 0),
@@ -378,4 +382,223 @@ test('MCP handler exposes all 6 tools and dispatches tool calls properly', async
   const stateRes = await handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_cad_state', arguments: {} } });
   assert.equal(stateRes.result.content[0].type, 'text');
   assert.equal(calls.length, 2);
+});
+
+test('Imported Binary STL normalizes to Y=0 and stays watertight after Boolean Subtract', () => {
+  const platePts = generatePointsFromParams('rectangle', { cx: 0, cy: 0, width: 50, height: 30, angleDeg: 0 });
+  const plate = createExtrudeGeometry(platePts, { ...XZ_PLANE, origin: new THREE.Vector3(12, 18, -7) }, { height: 14, bevel: 0 });
+  const stlBuf = buildBinarySTL([plate]);
+
+  const imported = parseSTLBuffer(stlBuf, { unit: 'mm', centerXZ: true, dropToBed: true });
+  assert.equal(imported.analysis.openEdges, 0);
+  assert.equal(imported.analysis.nonManifoldEdges, 0);
+  assert.equal(imported.analysis.isWatertight, true);
+  assert.ok(Math.abs(imported.analysis.boundingBox.min[1]) < 1e-4, `Expected min.y === 0, got ${imported.analysis.boundingBox.min[1]}`);
+  assert.ok(Math.abs(imported.analysis.boundingBox.width - 50) < 0.05);
+
+  const cutter = createExtrudeGeometry(
+    generatePointsFromParams('circle', { cx: 0, cy: 0, radius: 8 }, 28),
+    { ...XZ_PLANE, origin: new THREE.Vector3(0, -2, 0) },
+    { height: 22, bevel: 0 }
+  );
+  const remixed = performBoolean(imported.geometry, null, cutter, null, 'subtract');
+  const a = analyzeManifold(remixed);
+  assert.equal(a.openEdges, 0, `Expected 0 open edges after STL remix cut, got ${a.openEdges}`);
+  assert.equal(a.nonManifoldEdges, 0, `Expected 0 non-manifold edges after STL remix cut, got ${a.nonManifoldEdges}`);
+  assert.equal(a.isWatertight, true);
+  assert.ok(a.volumeCm3 < imported.analysis.volumeCm3);
+});
+
+test('Imported OBJ detects unit scale warning, scales in->mm, and stays watertight after Boolean Subtract', () => {
+  const unitCubeOBJ = [
+    'v 0 0 0',
+    'v 1 0 0',
+    'v 1 1 0',
+    'v 0 1 0',
+    'v 0 0 1',
+    'v 1 0 1',
+    'v 1 1 1',
+    'v 0 1 1',
+    'f 1 3 2', 'f 1 4 3',
+    'f 5 6 7', 'f 5 7 8',
+    'f 1 2 6', 'f 1 6 5',
+    'f 2 3 7', 'f 2 7 6',
+    'f 3 4 8', 'f 3 8 7',
+    'f 4 1 5', 'f 4 5 8',
+  ].join('\n');
+
+  const rawMm = parseOBJText(unitCubeOBJ, { unit: 'mm' });
+  assert.equal(rawMm.scaleWarning?.kind, 'too_small');
+
+  const scaledIn = parseOBJText(unitCubeOBJ, { unit: 'in', centerXZ: true, dropToBed: true });
+  assert.equal(scaledIn.scaleWarning, null);
+  assert.equal(scaledIn.analysis.isWatertight, true);
+  assert.ok(Math.abs(scaledIn.analysis.boundingBox.width - 25.4) < 0.05);
+  assert.ok(Math.abs(scaledIn.analysis.boundingBox.min[1]) < 1e-4);
+
+  const hole = createExtrudeGeometry(
+    generatePointsFromParams('circle', { cx: 0, cy: 0, radius: 5 }, 24),
+    { ...XZ_PLANE, origin: new THREE.Vector3(0, -2, 0) },
+    { height: 32, bevel: 0 }
+  );
+  const remixed = performBoolean(scaledIn.geometry, null, hole, null, 'subtract');
+  const a = analyzeManifold(remixed);
+  assert.equal(a.openEdges, 0, `Expected 0 open edges after OBJ remix cut, got ${a.openEdges}`);
+  assert.equal(a.nonManifoldEdges, 0, `Expected 0 non-manifold edges after OBJ remix cut, got ${a.nonManifoldEdges}`);
+  assert.equal(a.isWatertight, true);
+});
+
+test('resizeSketchToDimension updates line, circle, and rectangle with anchored start/edge', () => {
+  // Line: 60 mm -> 140 mm keeping start fixed at (5, 10)
+  const line = {
+    type: 'line',
+    closed: false,
+    mode: 'clean',
+    params: { start: { x: 5, y: 10 }, end: { x: 65, y: 10 }, length: 60, angleDeg: 0 },
+    cleanPoints: [],
+    points: [],
+  };
+  assert.equal(resizeSketchToDimension(line, 140, 'length'), true);
+  assert.equal(line.params.start.x, 5);
+  assert.equal(line.params.start.y, 10);
+  assert.equal(line.params.end.x, 145);
+  assert.equal(line.params.length, 140);
+
+  // Circle: Ø 24 mm -> Ø 50 mm
+  const circle = {
+    type: 'circle',
+    closed: true,
+    mode: 'clean',
+    params: { cx: 0, cy: 0, radius: 12 },
+    cleanPoints: [],
+    points: [],
+  };
+  assert.equal(resizeSketchToDimension(circle, 50, 'diameter'), true);
+  assert.equal(circle.params.radius, 25);
+
+  // Rectangle: 60x40 -> 100x40 with left edge anchored at -30
+  const rect = {
+    type: 'rectangle',
+    closed: true,
+    mode: 'clean',
+    params: { cx: 0, cy: 0, width: 60, height: 40, angleDeg: 0, cornerRadius: 0 },
+    cleanPoints: [],
+    points: [],
+  };
+  assert.equal(resizeSketchToDimension(rect, 100, 'width'), true);
+  assert.equal(rect.params.width, 100);
+  const minX = Math.min(...rect.points.map((p) => p.x));
+  const maxX = Math.max(...rect.points.map((p) => p.x));
+  assert.ok(Math.abs(minX - (-30)) < 1e-4, `Expected anchored minX=-30, got ${minX}`);
+  assert.ok(Math.abs(maxX - 70) < 1e-4, `Expected maxX=70, got ${maxX}`);
+});
+
+test('resizeSolidAnchored keeps Min X fixed and supports proportional Aspect Lock', () => {
+  const geo = createExtrudeGeometry(
+    generatePointsFromParams('rectangle', { cx: 0, cy: 0, width: 100, height: 20, angleDeg: 0 }),
+    XZ_PLANE,
+    { height: 30, bevel: 0 }
+  );
+  const solid = {
+    geometry: geo,
+    position: new THREE.Vector3(0, 0, 0),
+    rotation: new THREE.Euler(0, 0, 0),
+    scale: new THREE.Vector3(1, 1, 1),
+  };
+
+  // Stretch X from 100 mm to 140 mm with Min X anchored (-50)
+  const bb = resizeSolidAnchored(solid, 'x', 140, { anchor: 'minX', aspectLock: false });
+  assert.ok(Math.abs(bb.min.x - (-50)) < 1e-4, `Expected min.x === -50, got ${bb.min.x}`);
+  assert.ok(Math.abs(bb.max.x - 90) < 1e-4, `Expected max.x === 90, got ${bb.max.x}`);
+  assert.ok(Math.abs(bb.max.y - bb.min.y - 30) < 1e-4);
+
+  // Proportional scale with aspectLock: 140 -> 70 (0.5x on all axes)
+  const bbLocked = resizeSolidAnchored(solid, 'x', 70, { anchor: 'center', aspectLock: true });
+  assert.ok(Math.abs(bbLocked.max.x - bbLocked.min.x - 70) < 1e-4);
+  assert.ok(Math.abs(bbLocked.max.y - bbLocked.min.y - 15) < 1e-4);
+  assert.ok(Math.abs(bbLocked.max.z - bbLocked.min.z - 10) < 1e-4);
+});
+
+test('scaleSolidToMeasuredDistance scales uniformly to target mm distance', () => {
+  const geo = createExtrudeGeometry(
+    generatePointsFromParams('rectangle', { cx: 0, cy: 0, width: 40, height: 10, angleDeg: 0 }),
+    XZ_PLANE,
+    { height: 20, bevel: 0 }
+  );
+  const solid = {
+    geometry: geo,
+    position: new THREE.Vector3(0, 0, 0),
+    rotation: new THREE.Euler(0, 0, 0),
+    scale: new THREE.Vector3(1, 1, 1),
+  };
+
+  const res = scaleSolidToMeasuredDistance(
+    solid,
+    new THREE.Vector3(-20, 0, 0),
+    new THREE.Vector3(20, 0, 0),
+    100,
+    'uniform'
+  );
+  assert.ok(Math.abs(res.ratio - 2.5) < 1e-4);
+  const size = res.newBBox.getSize(new THREE.Vector3());
+  assert.ok(Math.abs(size.x - 100) < 1e-4);
+  assert.ok(Math.abs(size.y - 50) < 1e-4);
+  assert.ok(Math.abs(size.z - 25) < 1e-4);
+  assert.ok(Math.abs(res.newBBox.min.y) < 1e-4);
+});
+
+test('Linear and Circular Array produce watertight merged solids', () => {
+  const unitBox = createExtrudeGeometry(
+    generatePointsFromParams('rectangle', { cx: 0, cy: 0, width: 10, height: 10, angleDeg: 0 }),
+    XZ_PLANE,
+    { height: 8, bevel: 0 }
+  );
+  const unitVol = analyzeManifold(unitBox).volumeCm3;
+
+  const lin = createLinearArray(unitBox, { axis: 'x', count: 3, spacingMm: 18, merge: true });
+  const aLin = analyzeManifold(lin.merged);
+  assert.equal(aLin.openEdges, 0, `Linear array openEdges=${aLin.openEdges}`);
+  assert.equal(aLin.nonManifoldEdges, 0, `Linear array nonManifoldEdges=${aLin.nonManifoldEdges}`);
+  assert.equal(aLin.isWatertight, true);
+  assert.ok(Math.abs(aLin.volumeCm3 - unitVol * 3) < 0.05);
+  assert.ok(Math.abs(aLin.boundingBox.width - 46) < 0.05);
+
+  const cir = createCircularArray(unitBox, { axis: 'y', count: 6, radiusMm: 28, totalAngleDeg: 360, merge: true });
+  const aCir = analyzeManifold(cir.merged);
+  assert.equal(aCir.openEdges, 0, `Circular array openEdges=${aCir.openEdges}`);
+  assert.equal(aCir.nonManifoldEdges, 0, `Circular array nonManifoldEdges=${aCir.nonManifoldEdges}`);
+  assert.equal(aCir.isWatertight, true);
+  assert.ok(Math.abs(aCir.volumeCm3 - unitVol * 6) < 0.05);
+});
+
+test('M3 Counterbore & Hex Nut Trap (+0.25mm clearance) subtract watertight into a plate', () => {
+  const dims = getFastenerDimensions('M3', 'normal');
+  assert.equal(dims.clearanceMm, 0.25);
+  assert.equal(dims.holeDia, 3.25);
+  assert.equal(dims.headDia, 5.75);
+
+  const plate = createExtrudeGeometry(
+    generatePointsFromParams('rectangle', { cx: 0, cy: 0, width: 40, height: 30, angleDeg: 0 }),
+    XZ_PLANE,
+    { height: 12, bevel: 0 }
+  );
+  const plateVol = analyzeManifold(plate).volumeCm3;
+
+  const cbRaw = createFastenerCutterGeometry({ size: 'M3', type: 'counterbore', depthMm: 16, clearance: 'normal', segments: 24 });
+  const cbCutter = orientGeometryToSurface(cbRaw, new THREE.Vector3(-8, 12, 0), new THREE.Vector3(0, 1, 0));
+  const afterCB = performBoolean(plate, null, cbCutter, null, 'subtract');
+  const aCB = analyzeManifold(afterCB);
+  assert.equal(aCB.openEdges, 0, `M3 Counterbore openEdges=${aCB.openEdges}`);
+  assert.equal(aCB.nonManifoldEdges, 0, `M3 Counterbore nonManifoldEdges=${aCB.nonManifoldEdges}`);
+  assert.equal(aCB.isWatertight, true);
+  assert.ok(aCB.volumeCm3 < plateVol);
+
+  const nutRaw = createFastenerCutterGeometry({ size: 'M3', type: 'hexNutTrap', depthMm: 16, clearance: 'normal', segments: 24 });
+  const nutCutter = orientGeometryToSurface(nutRaw, new THREE.Vector3(8, 12, 0), new THREE.Vector3(0, 1, 0));
+  const afterNut = performBoolean(plate, null, nutCutter, null, 'subtract');
+  const aNut = analyzeManifold(afterNut);
+  assert.equal(aNut.openEdges, 0, `M3 HexNutTrap openEdges=${aNut.openEdges}`);
+  assert.equal(aNut.nonManifoldEdges, 0, `M3 HexNutTrap nonManifoldEdges=${aNut.nonManifoldEdges}`);
+  assert.equal(aNut.isWatertight, true);
+  assert.ok(aNut.volumeCm3 < plateVol);
 });

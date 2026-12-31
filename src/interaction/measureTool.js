@@ -105,7 +105,12 @@ export class MeasureTool {
 
     this.midpoint.addVectors(this.pointA, this.pointB).multiplyScalar(0.5);
     if (this.labelEl) {
-      this.labelEl.textContent = `${distance.toFixed(1)} mm  (ΔX ${Math.abs(dx).toFixed(1)} · ΔY ${Math.abs(dy).toFixed(1)} · ΔZ ${Math.abs(dz).toFixed(1)})`;
+      const distText = this.labelEl.querySelector('#measure-dist-text');
+      const targetInp = this.labelEl.querySelector('#measure-target-mm');
+      const msg = `${distance.toFixed(1)} mm  (ΔX ${Math.abs(dx).toFixed(1)} · ΔY ${Math.abs(dy).toFixed(1)} · ΔZ ${Math.abs(dz).toFixed(1)})`;
+      if (distText) distText.textContent = msg;
+      else this.labelEl.textContent = msg;
+      if (targetInp) targetInp.value = distance.toFixed(1);
       this.labelEl.hidden = false;
     }
 

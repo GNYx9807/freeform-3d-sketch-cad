@@ -659,22 +659,123 @@ button svg {
   font-variant-numeric: tabular-nums;
 }
 
+.live-cursor-dim {
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 3px 8px;
+  background: rgba(12, 24, 42, 0.9);
+  border: 1px solid #fbbf24;
+  border-radius: 6px;
+  color: #fef3c7;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 30;
+}
+
+.sketch-dim-badge {
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 4px 10px;
+  background: rgba(17, 24, 39, 0.92);
+  border: 1px solid #38bdf8;
+  border-radius: 999px;
+  color: #e0f2fe;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+  z-index: 26;
+}
+
+.sketch-dim-badge.editing {
+  padding: 4px 6px;
+  border-radius: 8px;
+  cursor: default;
+}
+
+.dim-edit-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dim-edit-form input[type="number"] {
+  width: 64px;
+  min-block-size: 24px;
+  padding: 2px 5px;
+  background: #0d121c;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dim-edit-form button {
+  min-inline-size: 26px;
+  min-block-size: 24px;
+  padding: 0 5px;
+  background: var(--accent);
+  border-color: var(--accent-bright);
+  color: #fff;
+}
+
 .measure-label {
   position: absolute;
   top: 0;
   left: 0;
-  padding: 5px 10px;
-  background: rgba(12, 24, 42, 0.92);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 10px;
+  background: rgba(12, 24, 42, 0.94);
   border: 1px solid #38bdf8;
-  border-radius: 999px;
+  border-radius: 10px;
   color: #e0f2fe;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  pointer-events: none;
+  pointer-events: auto;
   box-shadow: var(--shadow);
-  z-index: 25;
+  z-index: 27;
+}
+
+.measure-label[hidden],
+.live-cursor-dim[hidden],
+.sketch-dim-badge[hidden] {
+  display: none;
+}
+
+.measure-scale-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.measure-scale-row input[type="number"] {
+  width: 64px;
+  min-block-size: 24px;
+  padding: 2px 5px;
+  background: #0d121c;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+.measure-scale-row select {
+  min-block-size: 24px;
+  padding: 1px 4px;
+  background: #0d121c;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 11px;
 }
 
 .inspector-divider {
@@ -699,6 +800,29 @@ button svg {
   color: #6ee7b7;
   border-color: var(--success);
   background: var(--success-bg);
+}
+
+.panel-section[hidden] {
+  display: none;
+}
+
+.fastener-section {
+  gap: 7px;
+}
+
+.array-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
 }
 
 .ai-section {
@@ -735,6 +859,68 @@ button svg {
   font-size: 11px;
   line-height: 1.35;
   white-space: pre-wrap;
+}
+
+.drop-overlay[hidden],
+.import-unit-banner[hidden] {
+  display: none;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(8px);
+  border: 2px dashed var(--accent-bright);
+  border-radius: 16px;
+  z-index: 50;
+  pointer-events: none;
+}
+
+.drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 20px 28px;
+  background: rgba(17, 22, 32, 0.92);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+
+.drop-card span {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.import-unit-banner {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  max-width: min(560px, calc(100vw - 140px));
+  background: rgba(30, 24, 12, 0.94);
+  border: 1px solid var(--warning);
+  border-radius: 10px;
+  font-size: 12px;
+  color: #fef3c7;
+  box-shadow: var(--shadow);
+  z-index: 35;
+}
+
+.unit-btn-row {
+  display: inline-flex;
+  gap: 4px;
 }
 
 /* Toast Status */
