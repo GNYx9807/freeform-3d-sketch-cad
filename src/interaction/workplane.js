@@ -21,6 +21,12 @@ export const PLANE_PRESETS = {
   },
 };
 
+export function computeAlignedPlaneOffset(worldPoint, planeNormal) {
+  const p = worldPoint instanceof THREE.Vector3 ? worldPoint : new THREE.Vector3(worldPoint.x, worldPoint.y, worldPoint.z);
+  const n = planeNormal instanceof THREE.Vector3 ? planeNormal : new THREE.Vector3(planeNormal.x, planeNormal.y, planeNormal.z);
+  return p.dot(n.clone().normalize());
+}
+
 export class WorkplaneManager {
   constructor(scene) {
     this.scene = scene;
@@ -79,6 +85,17 @@ export class WorkplaneManager {
   setDepthOffset(offsetMm) {
     this.depthOffset = Math.max(-150, Math.min(150, offsetMm));
     this.syncVisual();
+  }
+
+  /**
+   * Aligns the active workplane depth offset so the plane passes precisely through `worldPoint`.
+   */
+  alignDepthToPoint(worldPoint) {
+    this.surfaceLock = null;
+    const preset = PLANE_PRESETS[this.activeKey] || PLANE_PRESETS.XZ;
+    this.depthOffset = Math.round(computeAlignedPlaneOffset(worldPoint, preset.normal) * 1000) / 1000;
+    this.syncVisual();
+    return this.getActivePlane(true);
   }
 
   clearSurfaceLock() {

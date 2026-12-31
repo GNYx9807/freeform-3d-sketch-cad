@@ -20,6 +20,8 @@ import { parseSTLBuffer, parseOBJText } from '../src/geometry/importMesh.js';
 import { resizeSketchToDimension, resizeSolidAnchored, scaleSolidToMeasuredDistance } from '../src/geometry/dimensions.js';
 import { createLinearArray, createCircularArray } from '../src/geometry/array.js';
 import { createFastenerCutterGeometry, getFastenerDimensions, orientGeometryToSurface } from '../src/geometry/fasteners.js';
+import { computeAlignedPlaneOffset, PLANE_PRESETS } from '../src/interaction/workplane.js';
+import { tryAutoChainSketch, getSketchWorldPoints } from '../src/sketch/chain.js';
 
 const XZ_PLANE = {
   origin: new THREE.Vector3(0, 0, 0),
@@ -601,4 +603,103 @@ test('M3 Counterbore & Hex Nut Trap (+0.25mm clearance) subtract watertight into
   assert.equal(aNut.nonManifoldEdges, 0, `M3 HexNutTrap nonManifoldEdges=${aNut.nonManifoldEdges}`);
   assert.equal(aNut.isWatertight, true);
   assert.ok(aNut.volumeCm3 < plateVol);
+});
+
+test('Snap-Aligned workplane depth offset matches exact snapped 3D endpoint', () => {
+  const snapPt = new THREE.Vector3(40, 20, 0);
+  const yzNormal = PLANE_PRESETS.YZ.normal;
+  const offset = computeAlignedPlaneOffset(snapPt, yzNormal);
+  assert.equal(offset, 40);
+
+  const alignedOrigin = yzNormal.clone().multiplyScalar(offset);
+  const rel = new THREE.Vector3().subVectors(snapPt, alignedOrigin);
+  const u = rel.dot(PLANE_PRESETS.YZ.uAxis);
+  const v = rel.dot(PLANE_PRESETS.YZ.vAxis);
+  const reconstructed = alignedOrigin
+    .clone()
+    .addScaledVector(PLANE_PRESETS.YZ.uAxis, u)
+    .addScaledVector(PLANE_PRESETS.YZ.vAxis, v);
+  assert.ok(reconstructed.distanceTo(snapPt) < 1e-4);
+});
+
+test('3D Auto-Chain merges XY + YZ + XZ lines into a 3D polyline and watertight Tube', () => {
+  const makeLineSketch = (id, a, b, plane) => {
+    const to2 = (p) => {
+      const d = new THREE.Vector3().subVectors(p, plane.origin);
+      return { x: d.dot(plane.uAxis), y: d.dot(plane.vAxis) };
+    };
+    const p2 = [to2(a), to2(b)];
+    return {
+      id,
+      visible: true,
+      type: 'line',
+      closed: false,
+      is3DPolyline: false,
+      mode: 'clean',
+      plane,
+      rawPoints: p2,
+      cleanPoints: p2,
+      points: p2,
+    };
+  };
+
+  const xyPlane = { origin: new THREE.Vector3(0, 0, 0), uAxis: PLANE_PRESETS.XY.uAxis.clone(), vAxis: PLANE_PRESETS.XY.vAxis.clone(), normal: PLANE_PRESETS.XY.normal.clone() };
+  const yzPlane40 = { origin: new THREE.Vector3(40, 0, 0), uAxis: PLANE_PRESETS.YZ.uAxis.clone(), vAxis: PLANE_PRESETS.YZ.vAxis.clone(), normal: PLANE_PRESETS.YZ.normal.clone() };
+  const xzPlane25 = { origin: new THREE.Vector3(0, 25, 0), uAxis: PLANE_PRESETS.XZ.uAxis.clone(), vAxis: PLANE_PRESETS.XZ.vAxis.clone(), normal: PLANE_PRESETS.XZ.normal.clone() };
+
+  const s1 = makeLineSketch('s1', new THREE.Vector3(0, 0, 0), new THREE.Vector3(40, 0, 0), xyPlane);
+  const s2 = makeLineSketch('s2', new THREE.Vector3(40, 0, 0), new THREE.Vector3(40, 0, 30), yzPlane40);
+  const c1 = tryAutoChainSketch(s2, [s1], { toleranceMm: 0.5 });
+  assert.equal(c1.chained, true);
+  assert.equal(c1.consumedIds[0], 's1');
+  assert.equal(c1.isClosed, false);
+
+  const s3 = makeLineSketch('s3', new THREE.Vector3(40, 0, 30), new THREE.Vector3(40, 25, 30), yzPlane40);
+  const c2 = tryAutoChainSketch(s3, [c1.mergedSketch], { toleranceMm: 0.5 });
+  assert.equal(c2.chained, true);
+  assert.equal(c2.is3D, true);
+  assert.equal(c2.mergedSketch.is3DPolyline, true);
+
+  const pts3 = getSketchWorldPoints(c2.mergedSketch);
+  assert.equal(pts3.length, 4);
+  const tubeGeo = createTubeGeometry(pts3, { diameter: 8, profile: 'circular', closed: false, radialSegments: 16 });
+  const aTube = analyzeManifold(tubeGeo);
+  assert.equal(aTube.openEdges, 0, `3D Tube openEdges=${aTube.openEdges}`);
+  assert.equal(aTube.nonManifoldEdges, 0, `3D Tube nonManifoldEdges=${aTube.nonManifoldEdges}`);
+  assert.equal(aTube.isWatertight, true);
+});
+
+test('Auto-Chain closes 4 coplanar edges into a loop and Extrudes watertight', () => {
+  const mk = (id, a, b) => ({
+    id,
+    visible: true,
+    type: 'line',
+    closed: false,
+    is3DPolyline: false,
+    mode: 'clean',
+    plane: XZ_PLANE,
+    rawPoints: [a, b],
+    cleanPoints: [a, b],
+    points: [a, b],
+  });
+
+  const e1 = mk('e1', { x: 0, y: 0 }, { x: 40, y: 0 });
+  const e2 = mk('e2', { x: 40, y: 0 }, { x: 40, y: 30 });
+  const e3 = mk('e3', { x: 40, y: 30 }, { x: 0, y: 30 });
+  const e4 = mk('e4', { x: 0, y: 30 }, { x: 0, y: 0 });
+
+  const c1 = tryAutoChainSketch(e2, [e1]);
+  const c2 = tryAutoChainSketch(e3, [c1.mergedSketch]);
+  const c3 = tryAutoChainSketch(e4, [c2.mergedSketch]);
+  assert.equal(c3.chained, true);
+  assert.equal(c3.isClosed, true);
+  assert.equal(c3.mergedSketch.closed, true);
+  assert.equal(c3.mergedSketch.is3DPolyline, false);
+
+  const solid = createExtrudeGeometry(c3.mergedSketch.points, c3.mergedSketch.plane, { height: 12 });
+  const a = analyzeManifold(solid);
+  assert.equal(a.openEdges, 0);
+  assert.equal(a.nonManifoldEdges, 0);
+  assert.equal(a.isWatertight, true);
+  assert.ok(Math.abs(a.volumeCm3 - 14.4) < 0.05, `Expected ~14.4 cm³, got ${a.volumeCm3}`);
 });

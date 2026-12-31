@@ -79,6 +79,8 @@ export class AppState {
     this.mirror = { x: false, y: false, z: false, merge: false };
     this.materialMode = 'cad';
     this.ghostSketches = false;
+    this.snapEnabled = true;
+    this.autoChain = true;
     this.history = [];
     this.historyIndex = -1;
     this.listeners = new Set();
@@ -102,6 +104,8 @@ export class AppState {
         visible: s.visible,
         type: s.type,
         closed: s.closed,
+        is3DPolyline: Boolean(s.is3DPolyline),
+        points3D: s.points3D ? s.points3D.map((p) => ({ x: p.x, y: p.y, z: p.z })) : null,
         mode: s.mode,
         snapStrength: s.snapStrength,
         confidence: s.confidence,

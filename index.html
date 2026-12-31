@@ -44,6 +44,8 @@
           <button type="button" class="pill-btn" data-plane="XY" aria-pressed="false" title="Lock to XY Front plane">XY</button>
           <button type="button" class="pill-btn" data-plane="YZ" aria-pressed="false" title="Lock to YZ Side plane">YZ</button>
           <span id="surface-lock-badge" class="surface-badge" hidden>Surface</span>
+          <button type="button" class="pill-btn" id="btn-snap-toggle" aria-pressed="true" title="3D Endpoint / Midpoint Snap (Shift+S)">3D Snap</button>
+          <button type="button" class="pill-btn" id="btn-chain-toggle" aria-pressed="true" title="Auto-Chain connected lines into 3D polylines">Chain</button>
         </div>
 
         <div class="topbar-group depth-group" role="group" aria-label="Workplane depth offset">
@@ -282,6 +284,7 @@
           </section>
         </aside>
 
+        <div id="snap-indicator" class="snap-indicator snap-endpoint" hidden></div>
         <div id="live-cursor-dim" class="live-cursor-dim" hidden></div>
         <div id="sketch-dim-badge" class="sketch-dim-badge" role="button" tabindex="0" hidden></div>
 

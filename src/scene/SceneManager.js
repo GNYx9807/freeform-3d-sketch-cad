@@ -7,6 +7,8 @@ import { WorkplaneManager } from '../interaction/workplane.js';
 import { PushPullHandle } from '../interaction/pushPullHandle.js';
 import { MeasureTool } from '../interaction/measureTool.js';
 import { LiveDimensionOverlay } from '../interaction/liveDimension.js';
+import { SketchSnapManager } from '../interaction/sketchSnap.js';
+import { getSketchWorldPoints } from '../sketch/chain.js';
 
 export class SceneManager {
   constructor(canvas, callbacks) {
@@ -79,6 +81,7 @@ export class SceneManager {
     this.liveDim = new LiveDimensionOverlay(this.camera, canvas, {
       onCommitDimension: (id, v1, field, v2) => this.cb.onCommitSketchDimension?.(id, v1, field, v2),
     });
+    this.snapMgr = new SketchSnapManager(document.getElementById('snap-indicator'));
 
     // Mirror plane indicators
     this.mirrorPlanes = {
@@ -181,13 +184,12 @@ export class SceneManager {
     for (const [id, sk] of sketchesMap.entries()) {
       alive.add(id);
       let line = this.sketchObjects.get(id);
-      const pts2 = sk.mode === 'raw' ? sk.rawPoints : sk.points;
-      const pts3 = pts2.map((p) => plane2DTo3D(p, sk.plane));
+      const pts3 = getSketchWorldPoints(sk);
       if (sk.closed && pts3.length >= 3) {
         pts3.push(pts3[0].clone());
       }
       const isSelected = selectedIds.includes(id);
-      const baseColor = isSelected ? 0x38bdf8 : sk.type === 'circle' ? 0x34d399 : sk.type === 'rectangle' ? 0xa78bfa : 0xfbbf24;
+      const baseColor = isSelected ? 0x38bdf8 : sk.is3DPolyline ? 0xf472b6 : sk.type === 'circle' ? 0x34d399 : sk.type === 'rectangle' ? 0xa78bfa : 0xfbbf24;
       const color = ghostMode && !isSelected ? 0x64748b : baseColor;
 
       if (!line) {
@@ -276,8 +278,8 @@ export class SceneManager {
   syncPushPullHandle(sketchesMap, selectedIds) {
     if (selectedIds.length === 1 && sketchesMap.has(selectedIds[0])) {
       const sk = sketchesMap.get(selectedIds[0]);
-      this.pushPull.attachToSketch(sk);
-      this.liveDim.attachToSketch(sk);
+      this.pushPull.attachToSketch(sk.is3DPolyline ? null : sk);
+      this.liveDim.attachToSketch(sk.is3DPolyline ? null : sk);
     } else {
       this.pushPull.attachToSketch(null);
       this.liveDim.attachToSketch(null);

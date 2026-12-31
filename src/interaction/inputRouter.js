@@ -22,6 +22,8 @@ export class InputRouter {
     this.strokePlane = null;
     this.strokeThreePlane = null;
     this.rawPoints2D = [];
+    this.startSnapPoint = null;
+    this.endSnapPoint = null;
     this.previewLine = null;
     this.activeTouches = new Set();
 
@@ -95,6 +97,32 @@ export class InputRouter {
 
     if (this.shouldDraw(event)) {
       this.raycaster.setFromCamera(this.ndc, this.camera);
+      const state = this.cb.getState();
+
+      // Check 3D Endpoint/Vertex/Midpoint snap BEFORE raycasting the plane/surface
+      const snapHit = state.snapEnabled
+        ? this.cb.findSnapPoint?.(event.clientX, event.clientY, event.pointerType)
+        : null;
+
+      this.startSnapPoint = null;
+      this.endSnapPoint = null;
+
+      if (snapHit) {
+        // Align active workplane depth offset so it passes precisely through the snapped 3D point
+        this.strokePlane = this.workplane.alignDepthToPoint(snapHit.point);
+        this.cb.onWorkplaneDepthAligned?.(this.workplane.depthOffset);
+        this.cb.onSurfaceLockChange?.(false);
+        this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
+        this.startSnapPoint = snapHit.point.clone();
+
+        this.drawing = true;
+        this.activePointerId = event.pointerId;
+        this.controls.enabled = false;
+        this.rawPoints2D = [this.workplane.projectPointTo2D(snapHit.point, this.strokePlane)];
+        this.canvas.setPointerCapture?.(event.pointerId);
+        this.cb.onStrokeStart?.(snapHit.point, this.strokePlane);
+        return;
+      }
 
       // Draw-on-Surface: if starting on an existing solid mesh, lock to its surface plane
       const solidMeshes = this.cb.getSolidMeshes();
@@ -141,11 +169,26 @@ export class InputRouter {
       return;
     }
 
+    const state = this.cb.getState();
+    const snapAllowed = state.snapEnabled && (state.tool === 'sketch' || event.pointerType === 'pen' || (event.pointerType === 'touch' && state.fingerDraw));
+    const snapHit = snapAllowed
+      ? this.cb.findSnapPoint?.(event.clientX, event.clientY, event.pointerType)
+      : null;
+    if (!snapAllowed) {
+      this.cb.clearSnapIndicator?.();
+    }
+
     if (!this.drawing || event.pointerId !== this.activePointerId) return;
 
-    this.raycaster.setFromCamera(this.ndc, this.camera);
-    const hitPt = new THREE.Vector3();
-    if (!this.raycaster.ray.intersectPlane(this.strokeThreePlane, hitPt)) return;
+    let hitPt = new THREE.Vector3();
+    if (snapHit) {
+      hitPt.copy(snapHit.point);
+      this.endSnapPoint = snapHit.point.clone();
+    } else {
+      this.endSnapPoint = null;
+      this.raycaster.setFromCamera(this.ndc, this.camera);
+      if (!this.raycaster.ray.intersectPlane(this.strokeThreePlane, hitPt)) return;
+    }
 
     const p2 = this.workplane.projectPointTo2D(hitPt, this.strokePlane);
     const last = this.rawPoints2D[this.rawPoints2D.length - 1];
@@ -168,12 +211,19 @@ export class InputRouter {
     if (this.drawing && event.pointerId === this.activePointerId) {
       const pts = this.rawPoints2D;
       const plane = this.strokePlane;
+      const snapInfo = {
+        startSnapPoint: this.startSnapPoint,
+        endSnapPoint: this.endSnapPoint,
+      };
       this.drawing = false;
       this.activePointerId = null;
+      this.startSnapPoint = null;
+      this.endSnapPoint = null;
       this.controls.enabled = true;
+      this.cb.clearSnapIndicator?.();
       this.canvas.releasePointerCapture?.(event.pointerId);
       if (pts.length >= 2) {
-        this.cb.onStrokeEnd?.(pts, plane);
+        this.cb.onStrokeEnd?.(pts, plane, snapInfo);
       } else {
         this.cb.onStrokeCancel?.();
       }

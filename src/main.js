@@ -16,6 +16,7 @@ import { importMeshFile, parseSTLBuffer, parseOBJText } from './geometry/importM
 import { resizeSketchToDimension, resizeSolidAnchored, scaleSolidToMeasuredDistance } from './geometry/dimensions.js';
 import { createLinearArray, createCircularArray } from './geometry/array.js';
 import { createFastenerCutterGeometry, orientGeometryToSurface, getFastenerDimensions } from './geometry/fasteners.js';
+import { getSketchWorldPoints, tryAutoChainSketch } from './sketch/chain.js';
 import { buildAIContextPrompt } from './ai/designSchema.js';
 import { reconstructDesign } from './ai/reconstructor.js';
 import { McpBridgeClient } from './bridge/mcpClient.js';
@@ -53,6 +54,20 @@ class SketchCADApp {
       onSurfaceLockChange: (locked) => {
         this.ui.syncHeader(this.state, this.sceneMgr.workplane.getActivePlane().label, locked);
       },
+      findSnapPoint: (clientX, clientY, pointerType) =>
+        this.sceneMgr.snapMgr.findSnap(
+          clientX,
+          clientY,
+          pointerType,
+          this.sceneMgr.camera,
+          canvas,
+          this.state.sketches
+        ),
+      clearSnapIndicator: () => this.sceneMgr.snapMgr.clear(),
+      onWorkplaneDepthAligned: (offsetMm) => {
+        this.state.depthOffset = offsetMm;
+        this.ui.syncHeader(this.state, this.sceneMgr.workplane.getActivePlane().label, false);
+      },
       onStrokeStart: (hitPt, plane) => {
         this.sceneMgr.updateLiveStroke([this.sceneMgr.workplane.projectPointTo2D(hitPt, plane)], plane);
       },
@@ -62,10 +77,10 @@ class SketchCADApp {
           this.sceneMgr.liveDim.updateCursor(pts2D, clientX, clientY);
         }
       },
-      onStrokeEnd: (rawPts2D, plane) => {
+      onStrokeEnd: (rawPts2D, plane, snapInfo) => {
         this.sceneMgr.clearLiveStroke();
         this.sceneMgr.liveDim.hideCursor();
-        this.createSketchFromStroke(rawPts2D, plane);
+        this.createSketchFromStroke(rawPts2D, plane, snapInfo);
       },
       onStrokeCancel: () => {
         this.sceneMgr.clearLiveStroke();
@@ -138,6 +153,10 @@ class SketchCADApp {
         return;
       }
       if (key === 'v') this.setTool('select');
+      else if (e.shiftKey && key === 's') {
+        e.preventDefault();
+        this.toggleSnapEnabled();
+      }
       else if (key === 's') this.setTool('sketch');
       else if (key === 'e') this.setTool('pushpull');
       else if (key === 't') this.setTool('tube');
@@ -153,15 +172,37 @@ class SketchCADApp {
     });
   }
 
-  createSketchFromStroke(rawPts2D, plane) {
+  createSketchFromStroke(rawPts2D, plane, snapInfo = null) {
     const result = autoCleanSketch(rawPts2D, { snapStrength: 1.0 });
+
+    // Preserve exact snapped 3D endpoint coordinates so angle-snap never drifts off the target vertex
+    if (result.type === 'line' && snapInfo) {
+      if (snapInfo.startSnapPoint) {
+        const s2 = this.sceneMgr.workplane.projectPointTo2D(snapInfo.startSnapPoint, plane);
+        result.params.start = { x: s2.x, y: s2.y };
+        result.cleanPoints[0] = { x: s2.x, y: s2.y };
+        result.points[0] = { x: s2.x, y: s2.y };
+      }
+      if (snapInfo.endSnapPoint) {
+        const e2 = this.sceneMgr.workplane.projectPointTo2D(snapInfo.endSnapPoint, plane);
+        result.params.end = { x: e2.x, y: e2.y };
+        result.cleanPoints[result.cleanPoints.length - 1] = { x: e2.x, y: e2.y };
+        result.points[result.points.length - 1] = { x: e2.x, y: e2.y };
+      }
+      const s = result.params.start;
+      const e = result.params.end;
+      result.params.length = Math.round(Math.hypot(e.x - s.x, e.y - s.y) * 100) / 100;
+      result.params.angleDeg = Math.round(((Math.atan2(e.y - s.y, e.x - s.x) * 180) / Math.PI) * 100) / 100;
+    }
+
     const labelMap = { line: 'Line', circle: 'Circle', rectangle: 'Rect', freeform: 'Curve' };
-    const sketch = {
+    let sketch = {
       id: nextId('sk'),
       name: `${labelMap[result.type] || 'Sketch'} ${this.state.sketches.size + 1}`,
       visible: true,
       type: result.type,
       closed: result.closed,
+      is3DPolyline: false,
       mode: 'clean',
       snapStrength: 1.0,
       confidence: result.confidence,
@@ -180,11 +221,40 @@ class SketchCADApp {
       tubeProfile: 'circular',
     };
 
+    let chainedMsg = null;
+    if (this.state.autoChain && !sketch.closed) {
+      const chainRes = tryAutoChainSketch(sketch, this.state.sketches, { toleranceMm: 0.5 });
+      if (chainRes.chained) {
+        for (const cid of chainRes.consumedIds) {
+          this.state.sketches.delete(cid);
+        }
+        sketch = chainRes.mergedSketch;
+        chainedMsg = chainRes.isClosed
+          ? 'Auto-chained into closed loop!'
+          : chainRes.is3D
+            ? `Auto-chained 3D polyline (${sketch.points3D.length} pts)`
+            : `Auto-chained (${sketch.points.length} pts)`;
+      }
+    }
+
     this.state.sketches.set(sketch.id, sketch);
     this.state.selectedIds = [sketch.id];
     this.state.pushHistory();
     this.refreshUI();
-    this.ui.showToast(`Recognized ${result.type}${result.closed ? ' (closed)' : ' (open)'}`);
+    this.ui.showToast(chainedMsg || `Recognized ${result.type}${result.closed ? ' (closed)' : ' (open)'}`);
+  }
+
+  toggleSnapEnabled() {
+    this.state.snapEnabled = !this.state.snapEnabled;
+    if (!this.state.snapEnabled) this.sceneMgr.snapMgr.clear();
+    this.refreshUI();
+    this.ui.showToast(this.state.snapEnabled ? '3D Snap ON' : '3D Snap OFF');
+  }
+
+  toggleAutoChain() {
+    this.state.autoChain = !this.state.autoChain;
+    this.refreshUI();
+    this.ui.showToast(this.state.autoChain ? 'Auto-Chain ON' : 'Auto-Chain OFF');
   }
 
   setSketchMode(id, mode) {
@@ -328,8 +398,7 @@ class SketchCADApp {
       return;
     }
     try {
-      const pts2 = sketch.mode === 'raw' ? sketch.rawPoints : sketch.points;
-      const pts3 = pts2.map((p) => plane2DTo3D(p, sketch.plane));
+      const pts3 = getSketchWorldPoints(sketch);
       const geo = createTubeGeometry(pts3, { diameter, profile, closed: sketch.closed, radialSegments: 24 });
       const solid = this.addSolidWithMirror(`Tube ${this.state.solids.size + 1}`, 'tube', geo, { diameter, profile });
       this.state.selectedIds = [solid.id];

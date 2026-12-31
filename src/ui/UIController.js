@@ -84,6 +84,14 @@ export class UIController {
       });
     });
 
+    // 3D Snap & Auto-Chain toggles
+    document.getElementById('btn-snap-toggle')?.addEventListener('click', () => {
+      this.app.toggleSnapEnabled();
+    });
+    document.getElementById('btn-chain-toggle')?.addEventListener('click', () => {
+      this.app.toggleAutoChain();
+    });
+
     // Depth offset
     this.depthSlider.addEventListener('input', (e) => {
       this.app.setDepthOffset(Number(e.target.value));
@@ -293,6 +301,10 @@ export class UIController {
     document.getElementById('btn-redo').setAttribute('aria-disabled', String(!state.canRedo()));
     const ghostBtn = document.getElementById('btn-ghost-toggle');
     if (ghostBtn) ghostBtn.setAttribute('aria-pressed', String(Boolean(state.ghostSketches)));
+    const snapBtn = document.getElementById('btn-snap-toggle');
+    if (snapBtn) snapBtn.setAttribute('aria-pressed', String(Boolean(state.snapEnabled)));
+    const chainBtn = document.getElementById('btn-chain-toggle');
+    if (chainBtn) chainBtn.setAttribute('aria-pressed', String(Boolean(state.autoChain)));
   }
 
   renderOutliner(state) {
