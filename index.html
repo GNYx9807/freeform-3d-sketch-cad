@@ -222,7 +222,10 @@
               <button type="button" class="vc-face vc-bottom" data-view-face="BOTTOM" title="Flat Bottom View (XZ)">BOTTOM</button>
             </div>
           </div>
-          <button type="button" id="btn-viewcube-3d" class="vc-home-btn" title="Return to 3D Isometric View">3D</button>
+          <div class="vc-btn-row">
+            <button type="button" id="btn-viewcube-3d" class="vc-home-btn" title="Return to 3D Isometric View">3D</button>
+            <button type="button" id="btn-viewcube-fit" class="vc-home-btn" title="Zoom to Fit selection or all objects">Fit</button>
+          </div>
         </div>
 
         <!-- Compact pen mode + 2D shape bar shown in Draw tool -->
@@ -276,6 +279,24 @@
           <button type="button" class="ctx-btn danger" id="ctx-delete" title="Delete selected sketch">Delete</button>
         </div>
 
+        <!-- Floating bottom action bar for Select tool, Single Solid, and Multi-Solid actions -->
+        <div id="solid-action-bar" class="context-bar solid-action-bar" role="toolbar" aria-label="Solid actions" hidden>
+          <button type="button" class="ctx-btn" id="solid-ctx-multi" aria-pressed="false" title="Toggle Multi-Select (tap solids to add or remove)">Multi</button>
+          <span class="bar-divider" id="solid-ctx-div" aria-hidden="true"></span>
+          <button type="button" class="ctx-btn" data-solid-transform="translate" aria-pressed="true" title="Move solid">Move</button>
+          <button type="button" class="ctx-btn" data-solid-transform="rotate" aria-pressed="false" title="Rotate solid">Rotate</button>
+          <button type="button" class="ctx-btn" data-solid-transform="scale" aria-pressed="false" title="Scale solid">Scale</button>
+          <button type="button" class="ctx-btn" id="solid-ctx-hollow" title="Hollow selected solid (2.0 mm shell)">Hollow</button>
+          <button type="button" class="ctx-btn" id="solid-ctx-copy" title="Duplicate selected solid">Copy</button>
+          <button type="button" class="ctx-btn primary-action" id="solid-ctx-union" title="Merge selected solids (Union)" hidden>Union</button>
+          <button type="button" class="ctx-btn danger" id="solid-ctx-cut" title="Subtract second solid from first (Cut)" hidden>Cut</button>
+          <button type="button" class="ctx-btn" id="solid-ctx-align-x" title="Align selected centers on X" hidden>Align X</button>
+          <button type="button" class="ctx-btn" id="solid-ctx-align-z" title="Align selected centers on Z" hidden>Align Z</button>
+          <button type="button" class="ctx-btn" id="solid-ctx-bed" title="Drop selected solids to Y=0 bed" hidden>Bed</button>
+          <button type="button" class="ctx-btn" id="solid-ctx-props" aria-pressed="false" title="Open Properties &amp; Dimensions panel">Properties</button>
+          <button type="button" class="ctx-btn danger" id="solid-ctx-delete" title="Delete selected solid(s)">Delete</button>
+        </div>
+
         <!-- State C: Right contextual drawer (hidden in State A; bottom sheet on narrow tablet/mobile) -->
         <aside id="inspector-drawer" class="right-drawer collapsed" aria-label="Object Inspector">
           <div class="drawer-topbar">
@@ -287,6 +308,7 @@
             <div class="section-header">
               <h2>Outliner</h2>
               <div class="section-actions">
+                <button type="button" class="xs-btn primary-action" id="btn-merge-visible" title="Merge all visible solids into one watertight body">Merge</button>
                 <button type="button" class="xs-btn" id="btn-duplicate" title="Duplicate selected">Dup</button>
                 <button type="button" class="xs-btn danger" id="btn-delete" title="Delete selected">Del</button>
               </div>

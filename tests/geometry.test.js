@@ -22,7 +22,7 @@ import { createLinearArray, createCircularArray } from '../src/geometry/array.js
 import { createFastenerCutterGeometry, getFastenerDimensions, orientGeometryToSurface } from '../src/geometry/fasteners.js';
 import { computeAlignedPlaneOffset, projectWorldPointOntoPlane, resolveDepthAlignmentForSnap, pickAutoPlaneWithHysteresis, computeLookAtPlaneCameraPose, intersectWorkplaneSafe, PLANE_PRESETS } from '../src/interaction/workplane.js';
 import { tryAutoChainSketch, getSketchWorldPoints } from '../src/sketch/chain.js';
-import { AppState, sanitizeSnapshot, serializeGeometryBinary, deserializeGeometry } from '../src/core/state.js';
+import { AppState, sanitizeSnapshot, serializeGeometryBinary, deserializeGeometry, applySelectionClick } from '../src/core/state.js';
 import { createAutosaveStore, AutosaveManager } from '../src/storage/autosave.js';
 import { computeSceneSolidMetrics, getMetricsCacheStats, resetMetricsCacheStats } from '../src/geometry/metricsCache.js';
 import { createNumpadState, applyNumpadKey, commitNumpadValue } from '../src/ui/floatingNumpad.js';
@@ -31,7 +31,7 @@ import { computeSolidPushPullAnchor } from '../src/interaction/pushPullGizmo.js'
 import { sliceSolidWithCurve } from '../src/modeling/sliceTool.js';
 import { computeCalibrationScaleFactor } from '../src/scene/referenceImage.js';
 import { buildRectPoints2D, buildCirclePoints2D, snapPoint2DToGrid } from '../src/sketch/shapes2d.js';
-import { getViewCubePose } from '../src/ui/ViewCube.js';
+import { getViewCubePose, computeZoomToFitPose } from '../src/ui/ViewCube.js';
 import { stabilizeStrokePoints, DigitizerSpikeGuard } from '../src/sketch/stabilizer.js';
 import { detectQuickShape, snapAngle2D, shouldTriggerLongPress } from '../src/sketch/quickShape.js';
 import { shouldSnapDuringMove, shouldIgnorePointerDuringDraw } from '../src/interaction/inputRouter.js';
@@ -2045,4 +2045,59 @@ test('Binary IndexedDB snapshot round-trip, dirty-flag tracking, and immediate f
   clean.solids[0].geometry.dispose();
   geo.dispose();
   mgr.dispose();
+});
+
+test('computeZoomToFitPose frames a bounding box along current camera angle and falls back on empty box', () => {
+  const box = new THREE.Box3(new THREE.Vector3(-40, 0, -20), new THREE.Vector3(60, 30, 20));
+  const curPos = new THREE.Vector3(100, 100, 100);
+  const curTarget = new THREE.Vector3(0, 0, 0);
+  const pose = computeZoomToFitPose(box, curPos, curTarget, 42, 1.45);
+
+  assert.ok(Math.abs(pose.target.x - 10) < 1e-4, `Expected center x=10, got ${pose.target.x}`);
+  assert.ok(Math.abs(pose.target.y - 15) < 1e-4);
+  assert.ok(pose.distance > 120 && pose.distance < 350, `Expected framing distance, got ${pose.distance}`);
+
+  const emptyPose = computeZoomToFitPose(new THREE.Box3(), curPos, curTarget);
+  assert.equal(emptyPose.face, 'ISO');
+});
+
+test('Tablet Multi-Select applySelectionClick adds/removes solids cleanly without Shift key', () => {
+  let sel = applySelectionClick([], 's1', { multiSelect: false });
+  assert.deepEqual(sel, ['s1']);
+  sel = applySelectionClick(sel, 's2', { multiSelect: false });
+  assert.deepEqual(sel, ['s2']);
+
+  // Multi-Select ON: tapping adds s1, tapping s2 again removes s2
+  sel = applySelectionClick(sel, 's1', { multiSelect: true });
+  assert.deepEqual(sel, ['s2', 's1']);
+  sel = applySelectionClick(sel, 's2', { multiSelect: true });
+  assert.deepEqual(sel, ['s1']);
+});
+
+test('Multi-solid sequential Union (Merge Visible) produces one watertight printable body', () => {
+  const b1 = createExtrudeGeometry(
+    [{ x: -20, y: -5 }, { x: 0, y: -5 }, { x: 0, y: 5 }, { x: -20, y: 5 }],
+    XZ_PLANE,
+    { height: 10, bevel: 0 }
+  );
+  const b2 = createExtrudeGeometry(
+    [{ x: -2, y: -5 }, { x: 18, y: -5 }, { x: 18, y: 5 }, { x: -2, y: 5 }],
+    XZ_PLANE,
+    { height: 10, bevel: 0 }
+  );
+  const b3 = createExtrudeGeometry(
+    [{ x: 16, y: -5 }, { x: 30, y: -5 }, { x: 30, y: 5 }, { x: 16, y: 5 }],
+    XZ_PLANE,
+    { height: 10, bevel: 0 }
+  );
+
+  const idMat = new THREE.Matrix4();
+  const m12 = performBoolean(b1, idMat, b2, idMat, 'union');
+  const m123 = performBoolean(m12, idMat, b3, idMat, 'union');
+  const analysis = analyzeManifold(m123);
+  assert.equal(analysis.openEdges, 0, 'Merged 3-part body must have 0 open edges');
+  assert.equal(analysis.nonManifoldEdges, 0, 'Merged 3-part body must have 0 non-manifold edges');
+  assert.ok(analysis.volumeCm3 > 4.5 && analysis.volumeCm3 < 5.5, `Expected ~5.0 cm³, got ${analysis.volumeCm3}`);
+
+  b1.dispose(); b2.dispose(); b3.dispose(); m12.dispose(); m123.dispose();
 });

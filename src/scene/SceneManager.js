@@ -10,7 +10,7 @@ import { LiveDimensionOverlay } from '../interaction/liveDimension.js';
 import { SketchSnapManager } from '../interaction/sketchSnap.js';
 import { SketchReticle } from '../interaction/sketchReticle.js';
 import { ReferenceImageManager } from './referenceImage.js';
-import { ViewCubeController, getViewCubePose } from '../ui/ViewCube.js';
+import { ViewCubeController, getViewCubePose, computeZoomToFitPose } from '../ui/ViewCube.js';
 import { getSketchWorldPoints } from '../sketch/chain.js';
 
 function createResilientWebGLRenderer(canvas) {
@@ -176,6 +176,7 @@ export class SceneManager {
     this.refImage = new ReferenceImageManager(this.scene);
     this.viewCube = new ViewCubeController(document.getElementById('viewcube-widget'), {
       onSelectFace: (face) => this.cb.onViewCubeFace?.(face),
+      onFitView: () => this.cb.onViewCubeFit?.(),
     });
     this.slicePreviewGroup = new THREE.Group();
     this.slicePreviewGroup.name = 'SlicePreviewGroup';
@@ -328,6 +329,56 @@ export class SceneManager {
   }
 
   /**
+   * Smoothly frames selected objects (or all visible scene geometry if none selected).
+   */
+  zoomToFit(selectedIds = [], durationMs = 250) {
+    const box = new THREE.Box3();
+    const idSet = new Set(selectedIds || []);
+
+    const expandFromObjects = (filterSelected) => {
+      for (const [id, mesh] of this.solidMeshes.entries()) {
+        if (!mesh.visible) continue;
+        if (filterSelected && !idSet.has(id)) continue;
+        mesh.updateWorldMatrix(true, false);
+        box.expandByObject(mesh);
+      }
+      for (const [id, line] of this.sketchObjects.entries()) {
+        if (!line.visible) continue;
+        if (filterSelected && !idSet.has(id)) continue;
+        line.updateWorldMatrix(true, false);
+        box.expandByObject(line);
+      }
+    };
+
+    if (idSet.size > 0) expandFromObjects(true);
+    if (box.isEmpty()) expandFromObjects(false);
+
+    const pose = computeZoomToFitPose(box, this.camera.position, this.controls.target, this.camera.fov || 42, 1.45);
+    if (durationMs <= 0) {
+      this.cameraAnim = null;
+      this.camera.position.copy(pose.position);
+      this.controls.target.copy(pose.target);
+      this.controls.update();
+      this.viewCube?.syncFromCamera(this.camera);
+      this.requestRender();
+      return pose;
+    }
+
+    this.cameraAnim = {
+      startTime: performance.now(),
+      durationMs,
+      fromPos: this.camera.position.clone(),
+      toPos: pose.position,
+      fromTarget: this.controls.target.clone(),
+      toTarget: pose.target,
+      fromUp: this.camera.up.clone(),
+      toUp: this.camera.up.clone(),
+    };
+    this.requestRender();
+    return pose;
+  }
+
+  /**
    * Smoothly aligns the camera 90° perpendicular to the active workplane (~250 ms).
    */
   alignCameraToWorkplane(durationMs = 250) {
@@ -356,6 +407,56 @@ export class SceneManager {
       toTarget: pose.target,
       fromUp: this.camera.up.clone(),
       toUp: pose.up,
+    };
+    this.requestRender();
+    return pose;
+  }
+
+  /**
+   * Smoothly frames selected objects (or all visible scene geometry if none selected).
+   */
+  zoomToFit(selectedIds = [], durationMs = 250) {
+    const box = new THREE.Box3();
+    const idSet = new Set(selectedIds || []);
+
+    const expandFromObjects = (filterSelected) => {
+      for (const [id, mesh] of this.solidMeshes.entries()) {
+        if (!mesh.visible) continue;
+        if (filterSelected && !idSet.has(id)) continue;
+        mesh.updateWorldMatrix(true, false);
+        box.expandByObject(mesh);
+      }
+      for (const [id, line] of this.sketchObjects.entries()) {
+        if (!line.visible) continue;
+        if (filterSelected && !idSet.has(id)) continue;
+        line.updateWorldMatrix(true, false);
+        box.expandByObject(line);
+      }
+    };
+
+    if (idSet.size > 0) expandFromObjects(true);
+    if (box.isEmpty()) expandFromObjects(false);
+
+    const pose = computeZoomToFitPose(box, this.camera.position, this.controls.target, this.camera.fov || 42, 1.45);
+    if (durationMs <= 0) {
+      this.cameraAnim = null;
+      this.camera.position.copy(pose.position);
+      this.controls.target.copy(pose.target);
+      this.controls.update();
+      this.viewCube?.syncFromCamera(this.camera);
+      this.requestRender();
+      return pose;
+    }
+
+    this.cameraAnim = {
+      startTime: performance.now(),
+      durationMs,
+      fromPos: this.camera.position.clone(),
+      toPos: pose.position,
+      fromTarget: this.controls.target.clone(),
+      toTarget: pose.target,
+      fromUp: this.camera.up.clone(),
+      toUp: this.camera.up.clone(),
     };
     this.requestRender();
     return pose;

@@ -7,6 +7,21 @@ export function nextId(prefix = 'obj') {
   return `${prefix}_${idCounter++}`;
 }
 
+/**
+ * Pure selection helper supporting desktop Shift-click and tablet Multi-Select toggle.
+ */
+export function applySelectionClick(currentIds = [], targetId, { additive = false, multiSelect = false } = {}) {
+  if (!targetId) return [];
+  if (additive || multiSelect) {
+    const idx = currentIds.indexOf(targetId);
+    if (idx >= 0) {
+      return currentIds.filter((id) => id !== targetId);
+    }
+    return [...currentIds, targetId];
+  }
+  return [targetId];
+}
+
 export function syncIdCounter(ids = []) {
   for (const id of ids) {
     const m = /_(\d+)$/.exec(id);
@@ -311,6 +326,7 @@ export class AppState {
     this.transformMode = 'translate';
     this.pushPullOp = 'new'; // 'new' | 'union' | 'subtract'
     this.fingerDraw = false;
+    this.multiSelect = false;
     this.planeMode = 'auto'; // Default smart Auto-Plane ('auto' | 'XZ' | 'XY' | 'YZ')
     this.depthOffset = 0;
     this.mirror = { x: false, y: false, z: false, merge: false };

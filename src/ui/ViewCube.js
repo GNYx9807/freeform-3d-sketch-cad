@@ -45,6 +45,38 @@ export function getViewCubePose(face, target = new THREE.Vector3(0, 12, 0), dist
 }
 
 /**
+ * Pure helper: computes a smooth Zoom-to-Fit camera pose framing a 3D bounding box
+ * while preserving the current camera viewing angle.
+ */
+export function computeZoomToFitPose(box, currentCameraPos, currentTarget, fovDeg = 42, padding = 1.45) {
+  if (!box || box.isEmpty()) {
+    return getViewCubePose('ISO', new THREE.Vector3(0, 12, 0), 160);
+  }
+  const center = new THREE.Vector3();
+  const size = new THREE.Vector3();
+  box.getCenter(center);
+  box.getSize(size);
+  const radius = Math.max(8, size.length() * 0.5);
+  const halfFovRad = ((fovDeg * 0.5) * Math.PI) / 180;
+  const distance = Math.max(45, Math.min(900, (radius / Math.max(0.1, Math.sin(halfFovRad))) * padding));
+
+  const dir = new THREE.Vector3();
+  if (currentCameraPos && currentTarget) {
+    dir.subVectors(currentCameraPos, currentTarget);
+  }
+  if (dir.lengthSq() < 1e-6) {
+    dir.set(115, 83, 130);
+  }
+  dir.normalize();
+  const position = center.clone().addScaledVector(dir, distance);
+  return {
+    position,
+    target: center,
+    distance,
+  };
+}
+
+/**
  * Zero-WebGL-context CSS 3D Interactive ViewCube synced in real time with the main Three.js camera.
  * Clicking any face snaps smoothly to a flat 90° view and locks the matching workplane;
  * clicking the `3D` button returns smoothly to a comfortable 3D isometric orbit view.
@@ -67,6 +99,10 @@ export class ViewCubeController {
       }
       if (e.target.closest('#btn-viewcube-3d')) {
         this.cb.onSelectFace?.('ISO');
+        return;
+      }
+      if (e.target.closest('#btn-viewcube-fit')) {
+        this.cb.onFitView?.();
       }
     });
   }

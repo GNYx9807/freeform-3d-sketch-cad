@@ -40,11 +40,13 @@ All generated solids maintain millimeter scale and outward-facing watertight top
 - **Export & Save:** Binary **`.STL`**, multi-part **`.3MF`** (zero-dependency ZIP/XML, Z-up, Bambu Studio / PrusaSlicer compatible), **`.GLB`**, and **`.json`** project save/load with 30-step Undo/Redo.
 - **IndexedDB Autosave & Session Recovery:** Silently saves your workspace (`~800 ms` debounce + immediate flush on tab hide / `pagehide` + `navigator.storage.persist()`), automatically restores the last session on reload (`"Previous session restored"` banner with one-click reset), and supports portable **`Save / Open Project (.f3d.json)`**.
 - **Tablet Floating Numpad:** Compact glassmorphism numeric keypad (`inputmode="none"`) for all mm inputs on touch/pen devices so the OS keyboard never covers the 3D viewport.
-- **v2.6.0 (Phase 1) Tablet Performance, Memory & Modular Architecture:**
+- **v2.6.0 Tablet Performance, Memory, Modular Architecture & Tablet UX Flow:**
   - **Versioned WeakMap Metrics Cache:** Caches per-geometry manifold topology & local bounding boxes keyed by `position.version` / `index.version`, eliminating redundant `geometry.clone()` + `analyzeManifold()` calls on every UI refresh.
   - **Copy-on-Write Structural-Sharing Undo/Redo:** Shares immutable `Float32Array` geometry buffers across history steps (allocating fresh copies on restore) for dramatically lower tablet RAM usage and instant Undo/Redo.
   - **Binary IndexedDB & Dirty-Flag Autosave:** Stores `Float32Array` buffers natively via Structured Clone only when the scene is dirty, with guaranteed immediate `flush()` on `visibilitychange` / `pagehide`.
   - **Code-Splitting & Offline Precache:** Lazy-loads Export (`.3MF`/`.GLB`/`.STL`), Import (`.STL`/`.OBJ`), AI/MCP, and Knife Slice chunks on demand while `vite.config.js` automatically injects all hashed chunks into `sw.js` for 100% offline PWA reliability.
+  - **Tablet Solid Action Bar & Multi-Select:** Selecting solids reveals a floating bottom bar (`Move | Rotate | Scale | Hollow | Copy | Properties | Delete`, or `Union | Cut | Align X/Z | Bed` for 2+ solids) with a one-tap `Multi` toggle (no Shift key needed) while keeping the 3D viewport spacious until `Properties` is opened.
+  - **One-Tap `Fit` (Zoom-to-Fit) & Outliner `Merge Visible` + Inline `Rename`:** Frame selected or all objects smoothly from the ViewCube `Fit` button, merge all visible solids into one watertight print body in one tap, and rename objects inline in the Outliner.
 - **v2.5.6 Mid-Stroke Snap Suppression, Strict Stylus Palm Lock, Digitizer Spike Guard & Angle Hysteresis:**
   - **Mid-Stroke Snap Suppression:** `Freehand` strokes snap cleanly on `pointerdown` and `pointerup` without magnetic side-pulling during `pointermove` (`Rect / Circle / Line` keep full snap active).
   - **Strict `pointerId` & Stylus Palm Isolation:** Locks `activeDrawPointerId` and ignores stray touch/palm or mismatched pointer events throughout the stroke.

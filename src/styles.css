@@ -868,10 +868,16 @@ button svg {
 .vc-top    { transform: rotateX(90deg) translateZ(27px); }
 .vc-bottom { transform: rotateX(-90deg) translateZ(27px); }
 
+.vc-btn-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .vc-home-btn {
-  min-width: 44px;
+  min-width: 34px;
   min-height: 26px;
-  padding: 0 10px;
+  padding: 0 8px;
   border-radius: 999px;
   background: rgba(17, 24, 39, 0.9);
   border: 1px solid #38bdf8;
@@ -885,6 +891,48 @@ button svg {
 .vc-home-btn:hover {
   background: #2563eb;
   color: #fff;
+}
+
+.context-bar.solid-action-bar {
+  max-width: calc(100vw - 24px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.context-bar.solid-action-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.ctx-btn[aria-pressed="true"] {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+
+.outliner-rename-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+.outliner-rename-btn:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.outliner-rename-input {
+  flex: 1;
+  min-width: 60px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid #38bdf8;
+  background: #0f172a;
+  color: #f8fafc;
+  font-size: 12px;
 }
 
 .long-press-menu {

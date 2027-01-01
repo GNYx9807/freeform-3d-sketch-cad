@@ -272,6 +272,55 @@ export class UIController {
       });
     });
 
+    // Outliner Merge Visible button
+    document.getElementById('btn-merge-visible')?.addEventListener('click', () => {
+      this.app.mergeVisibleSolids();
+    });
+
+    // Tablet-first Solid Action Bar (Multi-Select, Transform, Hollow, Copy, Union, Cut, Align, Bed, Properties, Delete)
+    this.solidActionBar = document.getElementById('solid-action-bar');
+    document.getElementById('solid-ctx-multi')?.addEventListener('click', () => {
+      this.app.toggleMultiSelect();
+    });
+    document.querySelectorAll('[data-solid-transform]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.app.setTool('select');
+        this.app.setTransformMode(btn.dataset.solidTransform);
+      });
+    });
+    document.getElementById('solid-ctx-hollow')?.addEventListener('click', () => {
+      const solid = this.app.state.selectedIds.map((id) => this.app.state.solids.get(id)).find(Boolean);
+      if (solid) this.app.shellSolid(solid, 2.0, 'top');
+    });
+    document.getElementById('solid-ctx-copy')?.addEventListener('click', () => {
+      this.app.duplicateSelected();
+    });
+    document.getElementById('solid-ctx-union')?.addEventListener('click', () => {
+      this.app.runBoolean('union');
+    });
+    document.getElementById('solid-ctx-cut')?.addEventListener('click', () => {
+      this.app.runBoolean('subtract');
+    });
+    document.getElementById('solid-ctx-align-x')?.addEventListener('click', () => {
+      this.app.alignSelected('x');
+    });
+    document.getElementById('solid-ctx-align-z')?.addEventListener('click', () => {
+      this.app.alignSelected('z');
+    });
+    document.getElementById('solid-ctx-bed')?.addEventListener('click', () => {
+      this.app.dropSelectedToBed();
+    });
+    document.getElementById('solid-ctx-props')?.addEventListener('click', () => {
+      const isCollapsed = this.drawer.classList.contains('collapsed');
+      this.drawerPinned = isCollapsed;
+      this.drawer.classList.toggle('collapsed', !isCollapsed);
+      document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', String(isCollapsed));
+      document.getElementById('solid-ctx-props')?.setAttribute('aria-pressed', String(isCollapsed));
+    });
+    document.getElementById('solid-ctx-delete')?.addEventListener('click', () => {
+      this.app.deleteSelected();
+    });
+
     const stage = document.querySelector('.viewport-stage');
     const dropOverlay = document.getElementById('drop-overlay');
     let dragDepth = 0;
@@ -517,17 +566,61 @@ export class UIController {
    */
   syncContextualLayout(state) {
     const sel = state.selectedIds || [];
+    const selectedSolids = sel.map((id) => state.solids.get(id)).filter(Boolean);
     const hasSketch = sel.some((id) => state.sketches.has(id));
-    const hasSolid = sel.some((id) => state.solids.has(id));
+    const hasSolid = selectedSolids.length > 0;
     const penBar = document.getElementById('pen-mode-bar');
     if (penBar) {
-      penBar.hidden = state.tool !== 'sketch' || hasSketch;
+      penBar.hidden = state.tool !== 'sketch' || hasSketch || hasSolid;
+    }
+
+    const solidBar = this.solidActionBar || document.getElementById('solid-action-bar');
+    const showSolidBar = !hasSketch && (hasSolid || state.tool === 'select');
+    if (solidBar) {
+      solidBar.hidden = !showSolidBar;
+      if (showSolidBar) {
+        const multiBtn = document.getElementById('solid-ctx-multi');
+        if (multiBtn) {
+          multiBtn.setAttribute('aria-pressed', String(Boolean(state.multiSelect)));
+          multiBtn.textContent = state.multiSelect ? 'Multi ON' : 'Multi';
+        }
+        const singleMode = selectedSolids.length === 1;
+        const multiMode = selectedSolids.length >= 2;
+        const anySolid = selectedSolids.length >= 1;
+
+        const setVis = (id, vis) => {
+          const el = document.getElementById(id);
+          if (el) el.hidden = !vis;
+        };
+        setVis('solid-ctx-div', anySolid);
+        solidBar.querySelectorAll('[data-solid-transform]').forEach((b) => {
+          b.hidden = !singleMode;
+          b.setAttribute('aria-pressed', String(b.dataset.solidTransform === state.transformMode));
+        });
+        setVis('solid-ctx-hollow', singleMode);
+        setVis('solid-ctx-copy', anySolid);
+        setVis('solid-ctx-union', multiMode);
+        setVis('solid-ctx-cut', multiMode);
+        setVis('solid-ctx-align-x', multiMode);
+        setVis('solid-ctx-align-z', multiMode);
+        setVis('solid-ctx-bed', multiMode);
+        setVis('solid-ctx-props', anySolid);
+        setVis('solid-ctx-delete', anySolid);
+
+        const propsBtn = document.getElementById('solid-ctx-props');
+        if (propsBtn) {
+          propsBtn.setAttribute('aria-pressed', String(!this.drawer.classList.contains('collapsed')));
+        }
+      }
     }
 
     if (hasSolid) {
       if (this.contextBar) this.contextBar.hidden = true;
-      this.drawer.classList.remove('collapsed');
-      document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'true');
+      // Keep the viewport spacious by default; only open Inspector when user pins/clicks Properties
+      if (!this.drawerPinned) {
+        this.drawer.classList.add('collapsed');
+        document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'false');
+      }
       return;
     }
 
@@ -602,6 +695,47 @@ export class UIController {
         this.app.selectSingle(item.id, e.shiftKey || e.metaKey || e.ctrlKey);
       });
 
+      const startInlineRename = () => {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'outliner-rename-input';
+        input.value = item.name;
+        input.maxLength = 48;
+        input.ariaLabel = `Rename ${item.name}`;
+        let done = false;
+        const commit = (save) => {
+          if (done) return;
+          done = true;
+          if (save) this.app.renameItem(item.id, input.value);
+          else this.renderOutliner(this.app.state);
+        };
+        input.addEventListener('keydown', (ev) => {
+          ev.stopPropagation();
+          if (ev.key === 'Enter') commit(true);
+          else if (ev.key === 'Escape') commit(false);
+        });
+        input.addEventListener('blur', () => commit(true));
+        nameBtn.replaceWith(input);
+        input.focus();
+        input.select();
+      };
+
+      nameBtn.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        startInlineRename();
+      });
+
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'outliner-rename-btn';
+      renameBtn.textContent = '✎';
+      renameBtn.title = 'Rename';
+      renameBtn.ariaLabel = `Rename ${item.name}`;
+      renameBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        startInlineRename();
+      });
+
       const eyeBtn = document.createElement('button');
       eyeBtn.type = 'button';
       eyeBtn.className = `outliner-eye-btn${item.visible ? '' : ' hidden-item'}`;
@@ -610,7 +744,7 @@ export class UIController {
       eyeBtn.ariaLabel = item.visible ? `Hide ${item.name}` : `Show ${item.name}`;
       eyeBtn.addEventListener('click', () => this.app.toggleVisibility(item.id));
 
-      row.append(cb, nameBtn, eyeBtn);
+      row.append(cb, nameBtn, renameBtn, eyeBtn);
       this.outlinerList.appendChild(row);
     }
   }

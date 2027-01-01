@@ -1,6 +1,6 @@
 import './styles.css';
 import * as THREE from 'three';
-import { AppState, nextId, syncIdCounter, sanitizeSnapshot, serializePlane, deserializePlane } from './core/state.js';
+import { AppState, nextId, syncIdCounter, sanitizeSnapshot, serializePlane, deserializePlane, applySelectionClick } from './core/state.js';
 import { autoCleanSketch, smoothOrganicStroke, generatePointsFromParams, ensureCCW, boundingBox2D, hasSelfIntersection2D } from './sketch/autoClean.js';
 import { createExtrudeGeometry } from './geometry/extrude.js';
 import { createTubeGeometry, createRibbonGeometry } from './geometry/tube.js';
@@ -89,6 +89,7 @@ class SketchCADApp {
       onRibbonDimsCommit: (solid, w, t) => this.updateRibbonDimensions(solid, w, t),
       onLiveSessionDepthCommit: (val) => this.updateLiveBooleanDepth(val),
       onViewCubeFace: (face) => this.selectViewCubeFace(face),
+      onViewCubeFit: () => this.zoomToFit(),
       onTransformChange: () => this.syncFromTransformGizmo(),
       onTransformCommit: () => {
         this.state.pushHistory();
@@ -1688,16 +1689,95 @@ class SketchCADApp {
   }
 
   selectSingle(id, additive = false) {
-    if (additive) {
-      if (this.state.selectedIds.includes(id)) {
-        this.state.selectedIds = this.state.selectedIds.filter((x) => x !== id);
-      } else {
-        this.state.selectedIds = [...this.state.selectedIds, id];
-      }
-    } else {
-      this.state.selectedIds = [id];
-    }
+    this.state.selectedIds = applySelectionClick(this.state.selectedIds, id, {
+      additive,
+      multiSelect: Boolean(this.state.multiSelect),
+    });
     this.refreshUI();
+  }
+
+  toggleMultiSelect(force) {
+    this.state.multiSelect = typeof force === 'boolean' ? force : !this.state.multiSelect;
+    this.refreshUI();
+    this.ui.showToast(this.state.multiSelect ? 'Multi-Select ON — tap solids to add/remove' : 'Multi-Select OFF');
+    return this.state.multiSelect;
+  }
+
+  zoomToFit(durationMs = 250) {
+    const pose = this.sceneMgr.zoomToFit(this.state.selectedIds, durationMs);
+    this.ui.showToast(this.state.selectedIds.length > 0 ? 'Focused on selection' : 'Framed all objects');
+    return pose;
+  }
+
+  renameItem(id, newName) {
+    const trimmed = String(newName || '').trim();
+    if (!trimmed) return false;
+    const item = this.state.sketches.get(id) || this.state.solids.get(id);
+    if (!item || item.name === trimmed) return false;
+    item.name = trimmed.slice(0, 48);
+    this.state.pushHistory();
+    this.refreshUI();
+    this.ui.showToast(`Renamed to "${item.name}"`);
+    return true;
+  }
+
+  mergeVisibleSolids() {
+    if (this.liveBoolSession) this.commitLiveBooleanSession();
+    const visibleSolids = Array.from(this.state.solids.values()).filter((s) => s.visible);
+    if (visibleSolids.length < 2) {
+      this.ui.showToast('Need at least 2 visible solids to merge.');
+      return null;
+    }
+
+    const toWorldGeo = (s) => {
+      const m = new THREE.Matrix4().compose(
+        s.position,
+        new THREE.Quaternion().setFromEuler(s.rotation),
+        s.scale
+      );
+      const g = s.geometry.clone();
+      g.applyMatrix4(m);
+      return g;
+    };
+
+    const identity = new THREE.Matrix4();
+    let accGeo = toWorldGeo(visibleSolids[0]);
+    try {
+      for (let i = 1; i < visibleSolids.length; i++) {
+        const nextGeo = toWorldGeo(visibleSolids[i]);
+        let merged;
+        try {
+          merged = performBoolean(accGeo, identity, nextGeo, identity, 'union');
+        } finally {
+          nextGeo.dispose();
+        }
+        const check = analyzeManifold(merged);
+        if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+          merged.dispose();
+          accGeo.dispose();
+          this.ui.showToast('Merge created open edges and was reverted to keep your model printable.', 4500);
+          return null;
+        }
+        accGeo.dispose();
+        accGeo = merged;
+      }
+
+      for (const s of visibleSolids) {
+        s.geometry.dispose();
+        this.state.solids.delete(s.id);
+      }
+      const mergedSolid = this.createSolidRecord('Merged Body', 'union', accGeo, { mergedCount: visibleSolids.length });
+      this.state.solids.set(mergedSolid.id, mergedSolid);
+      this.state.selectedIds = [mergedSolid.id];
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Merged ${visibleSolids.length} visible solids into 1 watertight body.`);
+      return mergedSolid;
+    } catch (err) {
+      accGeo?.dispose();
+      this.ui.showToast(`Merge failed: ${err.message}`);
+      return null;
+    }
   }
 
   toggleSelection(id, checked) {
