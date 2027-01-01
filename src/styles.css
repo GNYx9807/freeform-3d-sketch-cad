@@ -887,6 +887,54 @@ button svg {
   color: #fff;
 }
 
+.long-press-menu {
+  position: fixed;
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid #38bdf8;
+  border-radius: 12px;
+  backdrop-filter: blur(12px);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+}
+
+.long-press-menu[hidden] {
+  display: none;
+}
+
+.lp-btn {
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: rgba(30, 41, 59, 0.9);
+  border: 1px solid #334155;
+  color: #f1f5f9;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.lp-btn:hover {
+  background: #2563eb;
+  border-color: #60a5fa;
+  color: #fff;
+}
+
+.lp-btn.danger {
+  border-color: rgba(248, 113, 113, 0.55);
+  color: #fca5a5;
+}
+
+.lp-btn.danger:hover {
+  background: #dc2626;
+  border-color: #f87171;
+  color: #fff;
+}
+
 .pen-mode-bar[hidden] {
   display: none;
 }

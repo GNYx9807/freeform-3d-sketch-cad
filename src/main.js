@@ -24,6 +24,7 @@ import { reconstructDesign } from './ai/reconstructor.js';
 import { McpBridgeClient } from './bridge/mcpClient.js';
 import { AutosaveManager, requestPersistentStorage } from './storage/autosave.js';
 import { FloatingNumpad } from './ui/floatingNumpad.js';
+import { LongPressMenu } from './ui/LongPressMenu.js';
 import { SceneManager } from './scene/SceneManager.js';
 import { InputRouter } from './interaction/inputRouter.js';
 import { loadTemplateData } from './scene/templates.js';
@@ -177,12 +178,20 @@ class SketchCADApp {
         this.sceneMgr.setHoveredFeatureEdge(null, null);
         this.sceneMgr.updateLiveStroke([this.sceneMgr.workplane.projectPointTo2D(hitPt, plane)], plane, this.state.mirror.x);
       },
-      onStrokeUpdate: (pts2D, plane, clientX, clientY, customLabel = null) => {
-        this.sceneMgr.updateLiveStroke(pts2D, plane, this.state.mirror.x);
+      onStrokeUpdate: (pts2D, plane, clientX, clientY, customLabel = null, snappedHighlight = false) => {
+        this.sceneMgr.updateLiveStroke(pts2D, plane, this.state.mirror.x, snappedHighlight);
         if (typeof clientX === 'number') {
           this.sceneMgr.liveDim.updateCursor(pts2D, clientX, clientY, customLabel);
         }
       },
+      onQuickShapeSnap: (snapped) => {
+        if (snapped?.label) this.ui.showToast(snapped.label, 2200);
+      },
+      onAxisGuideChange: (a2D, b2D, plane) => {
+        this.sceneMgr.setAxisGuide(a2D, b2D, plane);
+      },
+      pickSurfaceHit: (ndc) => this.sceneMgr.pickSurfaceHit(ndc),
+      onLongPressSolid: (hit, clientX, clientY) => this.openLongPressMenuForSolid(hit, clientX, clientY),
       onShapeComplete: (shapeKind, shapeData, plane, snapInfo) => {
         this.sceneMgr.clearLiveStroke();
         this.sceneMgr.liveDim.hideCursor();
@@ -245,8 +254,11 @@ class SketchCADApp {
     this.bindKeyboardShortcuts();
     this.registerServiceWorker();
 
-    // Tablet floating numpad for numeric mm inputs (suppresses OS virtual keyboard)
+    // Tablet floating numpad & Long-Press Quick Action Menu
     this.numpad = new FloatingNumpad();
+    this.longPressMenu = new LongPressMenu(document.getElementById('long-press-menu'), {
+      onAction: (action, hit) => this.handleLongPressAction(action, hit),
+    });
 
     // IndexedDB autosave with tab-hide / pagehide flush + persistent storage request
     requestPersistentStorage();
@@ -1249,7 +1261,82 @@ class SketchCADApp {
     }
   }
 
+  openLongPressMenuForSolid(hit, clientX, clientY) {
+    if (!hit?.id || !this.state.solids.has(hit.id)) return;
+    if (this.liveBoolSession && hit.id !== this.liveBoolSession.hostId && hit.id !== this.liveBoolSession.childId) {
+      this.commitLiveBooleanSession();
+    }
+    this.state.selectedIds = [hit.id];
+    this.refreshUI();
+    this.longPressMenu?.open(hit, clientX, clientY);
+  }
+
+  handleLongPressAction(action, hit) {
+    const solid = hit?.id ? this.state.solids.get(hit.id) : null;
+    if (!solid) return;
+
+    if (action === 'resize') {
+      this.state.selectedIds = [solid.id];
+      this.state.tool = 'select';
+      this.refreshUI();
+      const badge = document.getElementById('pushpull-dim-badge');
+      if (badge && !badge.hidden) {
+        badge.click();
+        const inp = document.getElementById('pushpull-thickness-input') || document.getElementById('ribbon-width-input');
+        if (inp) this.numpad?.openFor(inp);
+      } else {
+        const wInput = document.querySelector('#inspector-content input[type="number"][data-numpad="true"]');
+        if (wInput) this.numpad?.openFor(wInput);
+      }
+      return;
+    }
+
+    if (action === 'sketch') {
+      if (hit.point && hit.faceNormalWorld) {
+        this.sceneMgr.workplane.lockToSurface(hit.point, hit.faceNormalWorld);
+        this.sceneMgr.alignCameraToWorkplane(250);
+        this.state.tool = 'sketch';
+        this.refreshUI();
+        this.ui.showToast('Locked to face — flat 90° sketch view ready.');
+      }
+      return;
+    }
+
+    if (action === 'hollow') {
+      this.shellSolid(solid, 2.0, 'top');
+      return;
+    }
+
+    if (action === 'copy') {
+      this.duplicateSolid(solid, 10);
+      return;
+    }
+
+    if (action === 'delete') {
+      this.state.selectedIds = [solid.id];
+      this.deleteSelected();
+    }
+  }
+
+  duplicateSolid(solid, offsetX = 10) {
+    if (!solid) return null;
+    const copy = this.createSolidRecord(`${solid.name} Copy`, solid.kind, solid.geometry.clone(), structuredClone(solid.meta || {}));
+    copy.position.copy(solid.position).add(new THREE.Vector3(offsetX, 0, 0));
+    copy.rotation.copy(solid.rotation);
+    copy.scale.copy(solid.scale);
+    this.state.solids.set(copy.id, copy);
+    this.state.selectedIds = [copy.id];
+    this.state.pushHistory();
+    this.refreshUI();
+    this.ui.showToast(`Copied "${solid.name}" (+${offsetX} mm X).`);
+    return copy;
+  }
+
   setTool(tool) {
+    this.inputRouter?.cancelStroke?.();
+    this.inputRouter?.clearLinePolygon?.();
+    this.longPressMenu?.close?.();
+    this.sceneMgr?.setAxisGuide?.(null, null, null);
     if (tool === 'tube') {
       const sk = this.state.selectedIds.map((id) => this.state.sketches.get(id)).find(Boolean);
       if (sk) {

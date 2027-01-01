@@ -40,6 +40,11 @@ All generated solids maintain millimeter scale and outward-facing watertight top
 - **Export & Save:** Binary **`.STL`**, multi-part **`.3MF`** (zero-dependency ZIP/XML, Z-up, Bambu Studio / PrusaSlicer compatible), **`.GLB`**, and **`.json`** project save/load with 30-step Undo/Redo.
 - **IndexedDB Autosave & Session Recovery:** Silently saves your workspace (`~800 ms` debounce + immediate flush on tab hide / `pagehide` + `navigator.storage.persist()`), automatically restores the last session on reload (`"Previous session restored"` banner with one-click reset), and supports portable **`Save / Open Project (.f3d.json)`**.
 - **Tablet Floating Numpad:** Compact glassmorphism numeric keypad (`inputmode="none"`) for all mm inputs on touch/pen devices so the OS keyboard never covers the 3D viewport.
+- **v2.5.3 Stabilizer, Hold-to-Snap (QuickShape), Tool-Respecting Stylus & Long-Press Menu:**
+  - **Live One-Euro Stroke Stabilizer:** Adaptive tremor filtering during `Freehand` sketching that preserves exact start/end snap points.
+  - **Hold-to-Snap (QuickShape):** Pause `~400 ms` at the end of a `Freehand` stroke to snap into a crisp `Line`, `Circle`, `Rectangle` (90° corners), or `Polygon` (keep dragging to fine-tune size). Normal quick lifts stay organic.
+  - **Smart `0° / 45° / 90°` & Perpendicular Angle Lock:** Automatic axis lock (`±7°`) with live axis guide line and angle readout in `Line` mode.
+  - **Tool-Respecting Stylus & Long-Press Quick Menu:** Stylus (`pen`) strictly follows the active tool (`Select`, `Measure`, `Slice`, `Draw`), and holding `~450 ms` on any 3D solid opens a quick menu (`Resize`, `Sketch`, `Hollow`, `Copy`, `Delete`) without interfering with `Hold-to-Snap`.
 - **v2.5.0 Feature-Edge Magnetic Snap, Interactive ViewCube, 2D Shape Tools, Instant `Cut` & WebGL Resilience:**
   - **Interactive CSS 3D ViewCube + `3D` Home:** Zero-WebGL-context orientation cube (`FRONT / BACK / RIGHT / LEFT / TOP / BOTTOM`) synced with the camera; click any face for a flat 90° view + matching workplane lock, or click `3D` / orbit freely at any time.
   - **Effortless 2D Sketch Tools (`Freehand | Rect | Circle | Line`) & Face Sketch:** Drag exact `Rect` (`W × H mm`) or `Circle` (`Ø mm`), tap point-to-point `Line` polygons with 5 mm grid snap, or double-tap any solid face (`Sketch on Face`) to lock onto it flat at 90°.

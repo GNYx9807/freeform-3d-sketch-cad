@@ -31,6 +31,8 @@ import { sliceSolidWithCurve } from '../src/modeling/sliceTool.js';
 import { computeCalibrationScaleFactor } from '../src/scene/referenceImage.js';
 import { buildRectPoints2D, buildCirclePoints2D, snapPoint2DToGrid } from '../src/sketch/shapes2d.js';
 import { getViewCubePose } from '../src/ui/ViewCube.js';
+import { stabilizeStrokePoints } from '../src/sketch/stabilizer.js';
+import { detectQuickShape, snapAngle2D, shouldTriggerLongPress } from '../src/sketch/quickShape.js';
 
 const XZ_PLANE = {
   origin: new THREE.Vector3(0, 0, 0),
@@ -1500,4 +1502,125 @@ test('ViewCube face mapping returns exact perpendicular camera pose and matching
 test('2D Grid Snap quantizes coordinates cleanly to 5 mm grid', () => {
   assert.deepEqual(snapPoint2DToGrid({ x: 12.3, y: -7.6 }, 5), { x: 10, y: -10 });
   assert.deepEqual(snapPoint2DToGrid({ x: 12.6, y: 2.4 }, 5), { x: 15, y: 0 });
+});
+
+test('One-Euro Stroke Stabilizer reduces jitter variance while preserving exact start/end', () => {
+  const noisy = [];
+  for (let i = 0; i <= 30; i++) {
+    const t = i / 30;
+    const jitter = i === 0 || i === 30 ? 0 : (i % 2 === 0 ? 1.8 : -1.8);
+    noisy.push({ x: t * 60, y: jitter });
+  }
+  const stabilized = stabilizeStrokePoints(noisy, { stepMs: 16 });
+  assert.deepEqual(stabilized[0], noisy[0], 'Start point must stay exact');
+  assert.deepEqual(stabilized[stabilized.length - 1], noisy[noisy.length - 1], 'End point must stay exact');
+
+  const variance = (arr) => arr.reduce((s, p) => s + p.y * p.y, 0) / arr.length;
+  assert.ok(variance(stabilized) < variance(noisy) * 0.45, 'Stabilizer must significantly reduce tremor variance');
+});
+
+test('QuickShape (Hold-to-Snap) snaps noisy rectangle, circle, and line into watertight geometry', () => {
+  // Noisy closed rectangle
+  const rectPts = [];
+  const corners = [[-20, -15], [20, -15], [20, 15], [-20, 15], [-20, -15]];
+  for (let s = 0; s < 4; s++) {
+    const [x0, y0] = corners[s];
+    const [x1, y1] = corners[s + 1];
+    for (let i = 0; i < 6; i++) {
+      const t = i / 6;
+      const n = Math.sin(i * 2.1 + s) * 0.9;
+      rectPts.push({ x: x0 + (x1 - x0) * t + n, y: y0 + (y1 - y0) * t - n * 0.7 });
+    }
+  }
+  rectPts.push({ x: -19.5, y: -14.5 });
+  const qRect = detectQuickShape(rectPts);
+  assert.equal(qRect.snapped, true);
+  assert.equal(qRect.kind, 'rectangle');
+  const gRect = createExtrudeGeometry(qRect.points, XZ_PLANE, { height: 6, bevel: 0 });
+  assert.equal(analyzeManifold(gRect).openEdges, 0);
+  gRect.dispose();
+
+  // Noisy closed circle
+  const circPts = [];
+  for (let i = 0; i <= 28; i++) {
+    const a = (i / 28) * Math.PI * 2;
+    const r = 16 + Math.sin(a * 5) * 0.8;
+    circPts.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
+  }
+  const qCirc = detectQuickShape(circPts);
+  assert.equal(qCirc.snapped, true);
+  assert.equal(qCirc.kind, 'circle');
+  const gCirc = createExtrudeGeometry(qCirc.points, XZ_PLANE, { height: 6, bevel: 0 });
+  assert.equal(analyzeManifold(gCirc).openEdges, 0);
+  gCirc.dispose();
+
+  // Slightly tilted open line (3.5 deg -> snaps to 0 deg)
+  const linePts = [];
+  const rad35 = (3.5 * Math.PI) / 180;
+  for (let i = 0; i <= 12; i++) {
+    const d = i * 4;
+    linePts.push({ x: Math.cos(rad35) * d, y: Math.sin(rad35) * d + Math.sin(i) * 0.3 });
+  }
+  const qLine = detectQuickShape(linePts);
+  assert.equal(qLine.snapped, true);
+  assert.equal(qLine.kind, 'line');
+  assert.equal(qLine.params.angleDeg, 0);
+});
+
+test('Smart Angle Lock snaps 3.5°->0°, 86°->90°, 43°->45° and leaves 22° free', () => {
+  const o = { x: 0, y: 0 };
+  const atDeg = (deg, len = 40) => ({ x: Math.cos((deg * Math.PI) / 180) * len, y: Math.sin((deg * Math.PI) / 180) * len });
+
+  const s0 = snapAngle2D(o, atDeg(3.5));
+  assert.equal(s0.snapped, true);
+  assert.equal(s0.angleDeg, 0);
+
+  const s90 = snapAngle2D(o, atDeg(86));
+  assert.equal(s90.snapped, true);
+  assert.equal(s90.angleDeg, 90);
+
+  const s45 = snapAngle2D(o, atDeg(43));
+  assert.equal(s45.snapped, true);
+  assert.equal(s45.angleDeg, 45);
+
+  const sFree = snapAngle2D(o, atDeg(22));
+  assert.equal(sFree.snapped, false);
+});
+
+test('Organic preservation keeps intentional S-curved closed shape freeform on normal release', () => {
+  const bean = [];
+  for (let i = 0; i <= 24; i++) {
+    const a = (i / 24) * Math.PI * 2;
+    const r = 18 + Math.sin(a * 2) * 7 + Math.cos(a * 3) * 4;
+    bean.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
+  }
+  const res = smoothOrganicStroke(bean, { autoClose: true });
+  assert.equal(res.type, 'freeform');
+  assert.equal(res.closed, true);
+  assert.ok(res.cleanPoints.length >= 24, 'Organic shape must not be collapsed into a 4-vertex rectangle');
+});
+
+test('Duplicate / Copy solid creates independent watertight geometry unaffected by copy disposal', () => {
+  const orig = createExtrudeGeometry(
+    [{ x: -10, y: -10 }, { x: 10, y: -10 }, { x: 10, y: 10 }, { x: -10, y: 10 }],
+    XZ_PLANE,
+    { height: 10, bevel: 0 }
+  );
+  const copy = orig.clone();
+  copy.translate(10, 0, 0);
+  const aCopy = analyzeManifold(copy);
+  assert.equal(aCopy.openEdges, 0);
+  assert.equal(aCopy.nonManifoldEdges, 0);
+
+  copy.dispose();
+  const aOrig = analyzeManifold(orig);
+  assert.equal(aOrig.openEdges, 0);
+  assert.ok(aOrig.volumeCm3 > 3.9);
+  orig.dispose();
+});
+
+test('Long-Press vs Hold-to-Snap separation rule prevents conflict', () => {
+  assert.equal(shouldTriggerLongPress({ movedPx: 2, pathPx: 3 }), true);
+  assert.equal(shouldTriggerLongPress({ movedPx: 8, pathPx: 8 }), false);
+  assert.equal(shouldTriggerLongPress({ movedPx: 2, pathPx: 45 }), false);
 });

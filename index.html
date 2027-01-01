@@ -437,6 +437,15 @@
           <button type="button" class="xs-btn" id="btn-recovery-new">New Scene</button>
         </div>
 
+        <!-- Long-Press Quick Action Menu on 3D solids -->
+        <div id="long-press-menu" class="long-press-menu" role="menu" aria-label="Solid quick actions" hidden>
+          <button type="button" class="lp-btn" data-lp-action="resize" role="menuitem">Resize</button>
+          <button type="button" class="lp-btn" data-lp-action="sketch" role="menuitem">Sketch</button>
+          <button type="button" class="lp-btn" data-lp-action="hollow" role="menuitem">Hollow</button>
+          <button type="button" class="lp-btn" data-lp-action="copy" role="menuitem">Copy</button>
+          <button type="button" class="lp-btn danger" data-lp-action="delete" role="menuitem">Delete</button>
+        </div>
+
         <div id="floating-numpad" class="floating-numpad" role="dialog" aria-label="Numeric keypad" hidden>
           <div class="numpad-header">
             <span id="numpad-label" class="numpad-label">Value</span>

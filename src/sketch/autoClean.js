@@ -848,7 +848,33 @@ export function smoothOrganicStroke(rawPoints2D, options = {}) {
     simplified = removeCornerMicroLoops2D(simplified, true, Math.min(5.0, Math.max(2.0, bb.diag * 0.04)));
   }
 
-  const smoothed = chaikinSmooth(simplified, 2, isClosed);
+  // Hybrid Straight/Curve Smoothing: preserve long straight edges while gently smoothing curved spans
+  let smoothed;
+  const nSimp = simplified.length;
+  if (nSimp >= 3) {
+    const hybrid = [];
+    const segCount = isClosed ? nSimp : nSimp - 1;
+    const straightLenThresh = Math.max(10, bb.diag * 0.18);
+    for (let i = 0; i < segCount; i++) {
+      const p0 = simplified[i];
+      const p1 = simplified[(i + 1) % nSimp];
+      const segLen = dist2(p0, p1);
+      if (segLen >= straightLenThresh) {
+        // Keep straight edge crisp by pinning endpoints
+        hybrid.push({ x: p0.x, y: p0.y });
+        hybrid.push({ x: p0.x * 0.9 + p1.x * 0.1, y: p0.y * 0.9 + p1.y * 0.1 });
+        hybrid.push({ x: p0.x * 0.1 + p1.x * 0.9, y: p0.y * 0.1 + p1.y * 0.9 });
+      } else {
+        hybrid.push({ x: p0.x, y: p0.y });
+        hybrid.push({ x: 0.75 * p0.x + 0.25 * p1.x, y: 0.75 * p0.y + 0.25 * p1.y });
+        hybrid.push({ x: 0.25 * p0.x + 0.75 * p1.x, y: 0.25 * p0.y + 0.75 * p1.y });
+      }
+    }
+    if (!isClosed) hybrid.push({ x: simplified[nSimp - 1].x, y: simplified[nSimp - 1].y });
+    smoothed = chaikinSmooth(hybrid, 1, isClosed);
+  } else {
+    smoothed = chaikinSmooth(simplified, 2, isClosed);
+  }
   const len = polylineLength(smoothed, isClosed);
   const targetCount = Math.min(96, Math.max(24, Math.round(len / 2.5)));
   let cleanPoints = resamplePolyline(smoothed, targetCount, isClosed);

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sketch3d-cad-v2.5.1';
+const CACHE_NAME = 'sketch3d-cad-v2.5.3';
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', (event) => {

@@ -219,6 +219,15 @@ export class SceneManager {
     this.hoveredEdgeLine.renderOrder = 992;
     this.scene.add(this.hoveredEdgeLine);
 
+    // Pre-allocated 2-vertex axis alignment guide line for 0°/45°/90° & perpendicular lock
+    const axisGuideGeo = new THREE.BufferGeometry();
+    axisGuideGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+    const axisGuideMat = new THREE.LineBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.65, depthTest: false });
+    this.axisGuideLine = new THREE.Line(axisGuideGeo, axisGuideMat);
+    this.axisGuideLine.visible = false;
+    this.axisGuideLine.renderOrder = 991;
+    this.scene.add(this.axisGuideLine);
+
     // Shared crisp feature-edge material for solid outlines (15° threshold)
     this.solidEdgeMat = new THREE.LineBasicMaterial({ color: 0x0f172a, transparent: true, opacity: 0.55 });
     this.solidEdgeSelMat = new THREE.LineBasicMaterial({ color: 0x93c5fd, transparent: true, opacity: 0.85 });
@@ -390,11 +399,40 @@ export class SceneManager {
     }
   }
 
-  updateLiveStroke(points2D, plane, mirrorX = false) {
+  setAxisGuide(a2D, b2D, plane) {
+    if (!this.axisGuideLine) return;
+    if (!a2D || !b2D || !plane) {
+      if (this.axisGuideLine.visible) {
+        this.axisGuideLine.visible = false;
+        this.requestRender();
+      }
+      return;
+    }
+    const dx = b2D.x - a2D.x;
+    const dy = b2D.y - a2D.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-3) {
+      this.axisGuideLine.visible = false;
+      return;
+    }
+    const ux = dx / len;
+    const uy = dy / len;
+    const p0 = plane2DTo3D({ x: a2D.x - ux * 120, y: a2D.y - uy * 120 }, plane);
+    const p1 = plane2DTo3D({ x: a2D.x + ux * 120, y: a2D.y + uy * 120 }, plane);
+    const attr = this.axisGuideLine.geometry.getAttribute('position');
+    attr.setXYZ(0, p0.x, p0.y, p0.z);
+    attr.setXYZ(1, p1.x, p1.y, p1.z);
+    attr.needsUpdate = true;
+    this.axisGuideLine.visible = true;
+    this.requestRender();
+  }
+
+  updateLiveStroke(points2D, plane, mirrorX = false, snappedHighlight = false) {
     if (!points2D || points2D.length < 2) {
       this.clearLiveStroke();
       return;
     }
+    this.previewLine.material.color.setHex(snappedHighlight ? 0x34d399 : 0xfbbf24);
     const count = Math.min(points2D.length, this.previewMaxPoints);
     const posAttr = this.previewLine.geometry.getAttribute('position');
     const mirrorAttr = this.previewMirrorLine.geometry.getAttribute('position');
@@ -761,6 +799,8 @@ export class SceneManager {
     this.previewMirrorLine?.material?.dispose();
     this.hoveredEdgeLine?.geometry?.dispose();
     this.hoveredEdgeLine?.material?.dispose();
+    this.axisGuideLine?.geometry?.dispose();
+    this.axisGuideLine?.material?.dispose();
     this.solidEdgeMat?.dispose();
     this.solidEdgeSelMat?.dispose();
     this.pushPull?.dispose?.();
