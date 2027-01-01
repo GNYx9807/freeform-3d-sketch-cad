@@ -270,7 +270,8 @@ export class AppState {
     this.ghostSketches = false;
     this.snapEnabled = true;
     this.autoChain = true;
-    this.penMode = 'solid'; // 'solid' | 'ribbon' | 'wire'
+    this.penMode = 'solid'; // 'solid' | 'ribbon' | 'cut' | 'wire'
+    this.drawShape = 'freehand'; // 'freehand' | 'rect' | 'circle' | 'line'
     this.organicSmooth = true;
     this.defaultSolidHeight = 6;
     this.defaultRibbonWidth = 4;

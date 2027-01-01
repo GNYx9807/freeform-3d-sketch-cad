@@ -10,7 +10,34 @@ import { LiveDimensionOverlay } from '../interaction/liveDimension.js';
 import { SketchSnapManager } from '../interaction/sketchSnap.js';
 import { SketchReticle } from '../interaction/sketchReticle.js';
 import { ReferenceImageManager } from './referenceImage.js';
+import { ViewCubeController, getViewCubePose } from '../ui/ViewCube.js';
 import { getSketchWorldPoints } from '../sketch/chain.js';
+
+function createResilientWebGLRenderer(canvas) {
+  try {
+    return new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'default',
+      preserveDrawingBuffer: false,
+    });
+  } catch (primaryErr) {
+    try {
+      return new THREE.WebGLRenderer({
+        canvas,
+        antialias: false,
+        failIfMajorPerformanceCaveat: false,
+        preserveDrawingBuffer: false,
+      });
+    } catch {
+      const err = new Error(
+        'Your browser could not allocate a WebGL 3D context (often caused by too many open 3D tabs or a recent GPU reset). Close extra tabs and restart your browser — your drawing is safely saved.'
+      );
+      err.cause = primaryErr;
+      throw err;
+    }
+  }
+}
 
 export class SceneManager {
   constructor(canvas, callbacks) {
@@ -23,16 +50,21 @@ export class SceneManager {
     this.camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.5, 5000);
     this.camera.position.set(115, 95, 130);
 
-    this.renderer = new THREE.WebGLRenderer({
-      canvas,
-      antialias: true,
-      powerPreference: 'high-performance',
-      preserveDrawingBuffer: false,
-    });
+    this.renderer = createResilientWebGLRenderer(canvas);
     const isCoarse = Boolean(window.matchMedia?.('(pointer: coarse)').matches);
     const maxPixelRatio = isCoarse ? 1.5 : 2;
     this.renderer.setPixelRatio(Math.max(1, Math.min(window.devicePixelRatio || 1, maxPixelRatio)));
     this.renderer.setSize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight, false);
+
+    // Release GPU context cleanly on reload/close to prevent WebGL context exhaustion across tabs
+    this.handleUnload = () => {
+      try {
+        this.renderer.dispose();
+        this.renderer.forceContextLoss?.();
+      } catch {}
+    };
+    window.addEventListener('pagehide', this.handleUnload);
+    window.addEventListener('beforeunload', this.handleUnload);
     this.contextLost = false;
     this.needsRender = true;
     this.isDrawingStroke = false;
@@ -131,6 +163,9 @@ export class SceneManager {
     this.snapMgr = new SketchSnapManager(document.getElementById('snap-indicator'));
     this.reticle = new SketchReticle(this.scene, this.camera, canvas, document.getElementById('reticle-height-label'));
     this.refImage = new ReferenceImageManager(this.scene);
+    this.viewCube = new ViewCubeController(document.getElementById('viewcube-widget'), {
+      onSelectFace: (face) => this.cb.onViewCubeFace?.(face),
+    });
     this.slicePreviewGroup = new THREE.Group();
     this.slicePreviewGroup.name = 'SlicePreviewGroup';
     this.scene.add(this.slicePreviewGroup);
@@ -238,6 +273,41 @@ export class SceneManager {
   }
 
   /**
+   * Smoothly animates the camera to a ViewCube face (FRONT/BACK/RIGHT/LEFT/TOP/BOTTOM)
+   * or 3D Isometric Home ('ISO').
+   */
+  alignCameraToViewCubeFace(face, durationMs = 250) {
+    const curDist = this.camera.position.distanceTo(this.controls.target);
+    const targetDist = Math.max(85, Math.min(320, curDist || 160));
+    const pose = getViewCubePose(face, this.controls.target, targetDist);
+
+    if (durationMs <= 0) {
+      this.cameraAnim = null;
+      this.camera.position.copy(pose.position);
+      this.controls.target.copy(pose.target);
+      this.camera.up.copy(pose.up);
+      this.camera.lookAt(pose.target);
+      this.controls.update();
+      this.viewCube?.syncFromCamera(this.camera);
+      this.requestRender();
+      return pose;
+    }
+
+    this.cameraAnim = {
+      startTime: performance.now(),
+      durationMs,
+      fromPos: this.camera.position.clone(),
+      toPos: pose.position,
+      fromTarget: this.controls.target.clone(),
+      toTarget: pose.target,
+      fromUp: this.camera.up.clone(),
+      toUp: pose.up,
+    };
+    this.requestRender();
+    return pose;
+  }
+
+  /**
    * Smoothly aligns the camera 90° perpendicular to the active workplane (~250 ms).
    */
   alignCameraToWorkplane(durationMs = 250) {
@@ -311,6 +381,7 @@ export class SceneManager {
       this.liveDim.updatePosition();
       this.reticle.updateLabelPosition();
       this.pushPull.updateBadgePosition?.();
+      this.viewCube?.syncFromCamera(this.camera);
       this.renderer.render(this.scene, this.camera);
     }
 
@@ -680,6 +751,8 @@ export class SceneManager {
 
   dispose() {
     cancelAnimationFrame(this.rafId);
+    window.removeEventListener('pagehide', this.handleUnload);
+    window.removeEventListener('beforeunload', this.handleUnload);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.previewLine?.geometry?.dispose();

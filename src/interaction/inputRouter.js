@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { intersectWorkplaneSafe } from './workplane.js';
+import { buildRectPoints2D, buildCirclePoints2D, snapPoint2DToGrid } from '../sketch/shapes2d.js';
 
 /**
  * Tablet-first input router separating stylus/drawing from touch/camera orbiting.
@@ -28,6 +29,12 @@ export class InputRouter {
     this.endSnapPoint = null;
     this.strokeHostSolidId = null;
     this.strokeMode = 'sketch';
+    this.shapeAnchor2D = null;
+    this.linePolyPts = [];
+    this.linePolyPlane = null;
+    this.linePolyHostSolidId = null;
+    this.lastTapTime = 0;
+    this.lastTapPos = null;
     this.previewLine = null;
     this.activeTouches = new Set();
 
@@ -58,6 +65,33 @@ export class InputRouter {
     if (e.code === 'Space' && !e.target.matches('input, select, textarea')) {
       this.spaceDown = true;
     }
+    if (e.key === 'Enter' && this.linePolyPts.length >= 2) {
+      e.preventDefault();
+      this.finishLinePolygon(this.linePolyPts.length >= 3);
+    } else if (e.key === 'Escape' && this.linePolyPts.length > 0) {
+      this.clearLinePolygon();
+    }
+  }
+
+  clearLinePolygon() {
+    this.linePolyPts = [];
+    this.linePolyPlane = null;
+    this.linePolyHostSolidId = null;
+    this.cb.onStrokeCancel?.();
+  }
+
+  finishLinePolygon(closed = false) {
+    if (this.linePolyPts.length < 2 || !this.linePolyPlane) {
+      this.clearLinePolygon();
+      return;
+    }
+    const pts = this.linePolyPts.map((p) => ({ x: p.x, y: p.y }));
+    const plane = this.linePolyPlane;
+    const hostSolidId = this.linePolyHostSolidId;
+    this.linePolyPts = [];
+    this.linePolyPlane = null;
+    this.linePolyHostSolidId = null;
+    this.cb.onShapeComplete?.('polygon', { points: pts, closed }, plane, { hostSolidId });
   }
 
   onKeyUp(e) {
@@ -150,19 +184,20 @@ export class InputRouter {
       this.startSnapPoint = null;
       this.endSnapPoint = null;
       this.strokeHostSolidId = null;
+      this.shapeAnchor2D = null;
 
       // Magnetic Surface + Edge/Curve/Endpoint anchor
       const anchor = state.snapEnabled
         ? this.cb.findMagneticAnchor?.(event.clientX, event.clientY, event.pointerType, this.raycaster)
         : null;
 
+      let startWorldPt = null;
       if (anchor) {
         if (anchor.kind === 'surface' && anchor.faceNormal) {
           this.strokePlane = this.workplane.lockToSurface(anchor.point, anchor.faceNormal);
           this.strokeHostSolidId = anchor.solidId || null;
           this.cb.onSurfaceLockChange?.(true);
         } else {
-          // endpoint / vertex / midpoint / curve / edge -> keep Auto-Plane orientation, lock depth offset to point
           this.strokePlane = this.workplane.alignDepthToPoint(anchor.point);
           this.strokeHostSolidId = anchor.solidId || null;
           this.cb.onWorkplaneDepthAligned?.(this.workplane.depthOffset);
@@ -170,53 +205,76 @@ export class InputRouter {
         }
         this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
         this.startSnapPoint = anchor.point.clone();
-
-        this.drawing = true;
-        this.drawingPointerType = event.pointerType;
-        this.activePointerId = event.pointerId;
-        this.controls.enabled = false;
-        this.cb.onStrokeDrawingStateChange?.(true);
-        this.cb.onGrazingAngleChange?.(false);
-        this.rawPoints2D = [this.workplane.projectPointTo2D(anchor.point, this.strokePlane)];
-        this.canvas.setPointerCapture?.(event.pointerId);
-        this.cb.onStrokeStart?.(anchor.point, this.strokePlane);
-        return;
-      }
-
-      // Draw-on-Surface fallback when snap is off: if starting on an existing solid mesh, lock to its surface plane
-      const solidMeshes = this.cb.getSolidMeshes();
-      const hits = solidMeshes.length > 0 ? this.raycaster.intersectObjects(solidMeshes, false) : [];
-      if (hits.length > 0 && hits[0].face) {
-        const hit = hits[0];
-        const worldNormal = hit.face.normal
-          .clone()
-          .transformDirection(hit.object.matrixWorld)
-          .normalize();
-        this.strokePlane = this.workplane.lockToSurface(hit.point, worldNormal);
-        this.strokeHostSolidId = hit.object.userData?.id || null;
-        this.cb.onSurfaceLockChange?.(true);
+        startWorldPt = anchor.point.clone();
       } else {
-        this.workplane.clearSurfaceLock();
-        this.cb.onSurfaceLockChange?.(false);
-        this.strokePlane = this.workplane.getActivePlane();
+        const solidMeshes = this.cb.getSolidMeshes();
+        const hits = solidMeshes.length > 0 ? this.raycaster.intersectObjects(solidMeshes, false) : [];
+        if (hits.length > 0 && hits[0].face) {
+          const hit = hits[0];
+          const worldNormal = hit.face.normal
+            .clone()
+            .transformDirection(hit.object.matrixWorld)
+            .normalize();
+          this.strokePlane = this.workplane.lockToSurface(hit.point, worldNormal);
+          this.strokeHostSolidId = hit.object.userData?.id || null;
+          this.cb.onSurfaceLockChange?.(true);
+        } else {
+          this.workplane.clearSurfaceLock();
+          this.cb.onSurfaceLockChange?.(false);
+          this.strokePlane = this.workplane.getActivePlane();
+        }
+        this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
+        const safeHit = intersectWorkplaneSafe(this.raycaster.ray, this.strokePlane, { maxDistMm: 500 });
+        this.cb.onGrazingAngleChange?.(safeHit.grazing);
+        if (!safeHit.point) return;
+        startWorldPt = safeHit.point;
       }
 
-      this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
-      const safeHit = intersectWorkplaneSafe(this.raycaster.ray, this.strokePlane, { maxDistMm: 500 });
-      this.cb.onGrazingAngleChange?.(safeHit.grazing);
-      if (!safeHit.point) {
+      const drawShape = state.drawShape || 'freehand';
+      let start2D = this.workplane.projectPointTo2D(startWorldPt, this.strokePlane);
+      if (state.snapEnabled && !anchor && drawShape !== 'freehand') {
+        start2D = snapPoint2DToGrid(start2D, 5);
+      }
+
+      // Line / Polygon tap-to-tap tool
+      if (drawShape === 'line') {
+        if (this.linePolyPts.length === 0) {
+          this.linePolyPlane = this.strokePlane;
+          this.linePolyHostSolidId = this.strokeHostSolidId;
+          this.linePolyPts.push(start2D);
+          this.cb.onStrokeStart?.(startWorldPt, this.linePolyPlane);
+          return;
+        }
+        const ptOnPolyPlane = intersectWorkplaneSafe(this.raycaster.ray, this.linePolyPlane, { maxDistMm: 500 });
+        if (!ptOnPolyPlane.point) return;
+        let next2D = this.workplane.projectPointTo2D(ptOnPolyPlane.point, this.linePolyPlane);
+        if (state.snapEnabled && !anchor) next2D = snapPoint2DToGrid(next2D, 5);
+
+        const first = this.linePolyPts[0];
+        if (this.linePolyPts.length >= 3 && Math.hypot(next2D.x - first.x, next2D.y - first.y) <= 8) {
+          this.finishLinePolygon(true);
+          return;
+        }
+        const last = this.linePolyPts[this.linePolyPts.length - 1];
+        if (Math.hypot(next2D.x - last.x, next2D.y - last.y) >= 1) {
+          this.linePolyPts.push(next2D);
+          this.cb.onStrokeUpdate?.(this.linePolyPts, this.linePolyPlane, event.clientX, event.clientY);
+        }
         return;
       }
-      const hitPt = safeHit.point;
 
+      // Rect / Circle drag tools or Freehand stroke
+      this.strokeMode = drawShape === 'rect' || drawShape === 'circle' ? drawShape : 'sketch';
+      this.shapeAnchor2D = start2D;
       this.drawing = true;
       this.drawingPointerType = event.pointerType;
       this.activePointerId = event.pointerId;
       this.controls.enabled = false;
       this.cb.onStrokeDrawingStateChange?.(true);
-      this.rawPoints2D = [this.workplane.projectPointTo2D(hitPt, this.strokePlane)];
+      this.cb.onGrazingAngleChange?.(false);
+      this.rawPoints2D = [start2D];
       this.canvas.setPointerCapture?.(event.pointerId);
-      this.cb.onStrokeStart?.(hitPt, this.strokePlane);
+      this.cb.onStrokeStart?.(startWorldPt, this.strokePlane);
       return;
     }
 
@@ -237,6 +295,21 @@ export class InputRouter {
     const snapAllowed = state.snapEnabled && (state.tool === 'sketch' || event.pointerType === 'pen' || (event.pointerType === 'touch' && state.fingerDraw));
 
     if (!this.drawing) {
+      // Live rubber-band preview while placing Line / Polygon vertices
+      if (this.linePolyPts.length > 0 && this.linePolyPlane) {
+        this.raycaster.setFromCamera(this.ndc, this.camera);
+        const safeHit = intersectWorkplaneSafe(this.raycaster.ray, this.linePolyPlane, { maxDistMm: 500 });
+        if (safeHit.point) {
+          let cur2D = this.workplane.projectPointTo2D(safeHit.point, this.linePolyPlane);
+          if (state.snapEnabled) cur2D = snapPoint2DToGrid(cur2D, 5);
+          const preview = [...this.linePolyPts, cur2D];
+          const prev = this.linePolyPts[this.linePolyPts.length - 1];
+          const segLen = Math.hypot(cur2D.x - prev.x, cur2D.y - prev.y);
+          this.cb.onStrokeUpdate?.(preview, this.linePolyPlane, event.clientX, event.clientY, `L: ${segLen.toFixed(1)} mm`);
+        }
+        return;
+      }
+
       if (snapAllowed) {
         this.raycaster.setFromCamera(this.ndc, this.camera);
         const anchor = this.cb.findMagneticAnchor?.(event.clientX, event.clientY, event.pointerType, this.raycaster);
@@ -289,7 +362,17 @@ export class InputRouter {
       hitPt.copy(safeHit.point);
     }
 
-    const p2 = this.workplane.projectPointTo2D(hitPt, this.strokePlane);
+    let p2 = this.workplane.projectPointTo2D(hitPt, this.strokePlane);
+    if (this.strokeMode === 'rect' || this.strokeMode === 'circle') {
+      if (state.snapEnabled && !snapHit) p2 = snapPoint2DToGrid(p2, 5);
+      const shapeData = this.strokeMode === 'rect'
+        ? buildRectPoints2D(this.shapeAnchor2D, p2)
+        : buildCirclePoints2D(this.shapeAnchor2D, p2, 48);
+      this.rawPoints2D = [...shapeData.points, shapeData.points[0]];
+      this.cb.onStrokeUpdate?.(this.rawPoints2D, this.strokePlane, event.clientX, event.clientY, shapeData.label);
+      return;
+    }
+
     const last = this.rawPoints2D[this.rawPoints2D.length - 1];
     if (!last || Math.hypot(p2.x - last.x, p2.y - last.y) >= 0.6) {
       this.rawPoints2D.push(p2);
@@ -328,6 +411,9 @@ export class InputRouter {
       if (pts.length >= 2) {
         if (this.strokeMode === 'slice') {
           this.cb.onSliceStrokeEnd?.(pts, plane);
+        } else if (this.strokeMode === 'rect' || this.strokeMode === 'circle') {
+          const cleanPts = pts.length > 3 ? pts.slice(0, -1) : pts;
+          this.cb.onShapeComplete?.(this.strokeMode, { points: cleanPts, closed: true }, plane, snapInfo);
         } else {
           this.cb.onStrokeEnd?.(pts, plane, snapInfo);
         }
@@ -335,13 +421,25 @@ export class InputRouter {
         this.cb.onStrokeCancel?.();
       }
       this.strokeMode = 'sketch';
+      this.shapeAnchor2D = null;
       this.rawPoints2D = [];
       return;
     }
 
-    // Simple click selection when pointer moved < 5px
+    // Simple click selection (and double-tap on solid face -> flat Face Sketch)
     if (this.pointerDownPos && Math.hypot(event.clientX - this.pointerDownPos.x, event.clientY - this.pointerDownPos.y) < 5) {
       this.setNDC(event);
+      const now = performance.now();
+      const isDoubleTap = this.lastTapPos &&
+        now - this.lastTapTime < 350 &&
+        Math.hypot(event.clientX - this.lastTapPos.x, event.clientY - this.lastTapPos.y) < 18;
+      this.lastTapTime = now;
+      this.lastTapPos = { x: event.clientX, y: event.clientY };
+
+      if (isDoubleTap && this.cb.onDoubleTapSolidFace?.(this.ndc)) {
+        this.pointerDownPos = null;
+        return;
+      }
       this.cb.onClickSelect?.(this.ndc, event);
     }
     this.pointerDownPos = null;

@@ -91,6 +91,7 @@ class SketchCADApp {
       onSolidThicknessCommit: (solid, height) => this.updateAutoSolidHeight(solid, height),
       onRibbonDimsCommit: (solid, w, t) => this.updateRibbonDimensions(solid, w, t),
       onLiveSessionDepthCommit: (val) => this.updateLiveBooleanDepth(val),
+      onViewCubeFace: (face) => this.selectViewCubeFace(face),
       onTransformChange: () => this.syncFromTransformGizmo(),
       onTransformCommit: () => {
         this.state.pushHistory();
@@ -176,12 +177,18 @@ class SketchCADApp {
         this.sceneMgr.setHoveredFeatureEdge(null, null);
         this.sceneMgr.updateLiveStroke([this.sceneMgr.workplane.projectPointTo2D(hitPt, plane)], plane, this.state.mirror.x);
       },
-      onStrokeUpdate: (pts2D, plane, clientX, clientY) => {
+      onStrokeUpdate: (pts2D, plane, clientX, clientY, customLabel = null) => {
         this.sceneMgr.updateLiveStroke(pts2D, plane, this.state.mirror.x);
         if (typeof clientX === 'number') {
-          this.sceneMgr.liveDim.updateCursor(pts2D, clientX, clientY);
+          this.sceneMgr.liveDim.updateCursor(pts2D, clientX, clientY, customLabel);
         }
       },
+      onShapeComplete: (shapeKind, shapeData, plane, snapInfo) => {
+        this.sceneMgr.clearLiveStroke();
+        this.sceneMgr.liveDim.hideCursor();
+        this.createFromShape2D(shapeKind, shapeData, plane, snapInfo);
+      },
+      onDoubleTapSolidFace: (ndc) => this.sketchOnFaceAtClick(ndc),
       onStrokeEnd: (rawPts2D, plane, snapInfo) => {
         this.sceneMgr.clearLiveStroke();
         this.sceneMgr.liveDim.hideCursor();
@@ -200,6 +207,10 @@ class SketchCADApp {
       onClickSelect: (ndc, event) => {
         if (this.state.tool === 'calibrateImage') {
           this.pickCalibrationPoint(ndc);
+          return;
+        }
+        if (this.state.tool === 'facesketch') {
+          this.sketchOnFaceAtClick(ndc);
           return;
         }
         if (this.state.tool === 'layflat') {
@@ -611,6 +622,101 @@ class SketchCADApp {
       this.ui.showToast(`Ribbon failed: ${err.message}`);
       return null;
     }
+  }
+
+  selectViewCubeFace(face) {
+    const pose = this.sceneMgr.alignCameraToViewCubeFace(face, 250);
+    if (pose.planeMode) {
+      this.state.planeMode = pose.planeMode;
+      this.sceneMgr.workplane.setMode(pose.planeMode);
+      document.querySelectorAll('[data-plane]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.plane === pose.planeMode));
+      });
+      this.ui.syncHeader(this.state, this.sceneMgr.workplane.getActivePlane().label, false);
+    }
+    this.ui.showToast(face === 'ISO' ? '3D Isometric view' : `Flat ${face} view (${pose.planeMode} plane)`);
+    return pose;
+  }
+
+  sketchOnFaceAtClick(ndc) {
+    const hit = this.sceneMgr.pickSurfaceHit(ndc);
+    if (!hit) return false;
+    this.sceneMgr.workplane.lockToSurface(hit.point, hit.faceNormalWorld);
+    this.sceneMgr.alignCameraToWorkplane(250);
+    this.state.tool = 'sketch';
+    this.refreshUI();
+    this.ui.showToast('Locked to face — flat 90° sketch view ready.');
+    return true;
+  }
+
+  setDrawShape(shape) {
+    this.inputRouter?.clearLinePolygon?.();
+    this.state.drawShape = ['freehand', 'rect', 'circle', 'line'].includes(shape) ? shape : 'freehand';
+    this.state.tool = 'sketch';
+    this.refreshUI();
+  }
+
+  createFromShape2D(shapeKind, shapeData, plane, snapInfo = null) {
+    const pts = shapeData?.points || [];
+    if (pts.length < 2) return;
+    const penMode = this.state.penMode || 'solid';
+    const isClosed = Boolean(shapeData.closed) && pts.length >= 3;
+
+    if (penMode === 'cut') {
+      if (!isClosed) {
+        this.ui.showToast('Close the outline on a solid to cut a hole or recess.');
+        return;
+      }
+      const host = this.findHostSolidForStroke(snapInfo?.hostSolidId, pts, plane);
+      if (!host) {
+        this.ui.showToast('Draw on an existing solid to cut a hole or recess.', 3500);
+        return;
+      }
+      this.startLiveBooleanSession(host, pts, plane, 'cut');
+      return;
+    }
+
+    if (penMode === 'ribbon' || !isClosed) {
+      this.createRibbonFromPoints(pts, plane, isClosed, snapInfo);
+      return;
+    }
+
+    if (penMode === 'solid') {
+      if (hasSelfIntersection2D(pts, true)) {
+        this.ui.showToast('Outline crosses itself — draw a simple closed loop or switch to Ribbon mode.', 4500);
+        return;
+      }
+      const host = snapInfo?.hostSolidId ? this.state.solids.get(snapInfo.hostSolidId) : null;
+      if (host && host.visible && !this.state.mirror.x && !this.state.mirror.y && !this.state.mirror.z) {
+        this.startLiveBooleanSession(host, pts, plane, 'separate');
+        return;
+      }
+      try {
+        const height = this.state.defaultSolidHeight || 6;
+        const geo = createExtrudeGeometry(pts, plane, { height, bevel: 0 });
+        const namePrefix = shapeKind === 'rect' ? 'Box' : shapeKind === 'circle' ? 'Cylinder' : 'Polygon';
+        const meta = {
+          sourceType: 'autoSolid',
+          shapeKind,
+          height,
+          bevel: 0,
+          points2D: pts.map((p) => ({ x: p.x, y: p.y })),
+          plane: serializePlane(plane),
+          hostSolidId: snapInfo?.hostSolidId || null,
+        };
+        const solid = this.addSolidWithMirror(`${namePrefix} ${this.state.solids.size + 1}`, 'extrude', geo, meta);
+        this.state.selectedIds = [solid.id];
+        this.state.pushHistory();
+        this.refreshUI();
+        this.ui.showToast(`Created ${namePrefix} (${height} mm).`);
+      } catch (err) {
+        this.ui.showToast(err.message);
+      }
+      return;
+    }
+
+    // Wire mode fallback
+    this.createSketchFromStroke(pts, plane, snapInfo);
   }
 
   setPenMode(mode) {
@@ -1177,6 +1283,12 @@ class SketchCADApp {
       }
     }
 
+    if (tool === 'facesketch') {
+      this.state.tool = 'facesketch';
+      this.refreshUI();
+      this.ui.showToast('Sketch on Face: click any flat face of a solid.');
+      return;
+    }
     if (tool === 'layflat') {
       this.state.tool = 'layflat';
       this.refreshUI();
@@ -2299,7 +2411,14 @@ async function bootstrap() {
   try {
     window.sketchCAD = new SketchCADApp();
   } catch (err) {
-    showFatalRecoveryOverlay('Startup Error', err?.stack || err?.message || String(err));
+    const msg = err?.message || String(err);
+    const isWebGL = /webgl/i.test(msg);
+    showFatalRecoveryOverlay(
+      isWebGL ? 'WebGL 3D Context Unavailable' : 'Startup Error',
+      isWebGL
+        ? 'Your browser could not allocate a WebGL 3D context (often caused by too many open 3D tabs or a recent GPU reset). Close extra tabs and restart your browser — your drawing is safely saved.'
+        : err?.stack || msg
+    );
   }
 }
 

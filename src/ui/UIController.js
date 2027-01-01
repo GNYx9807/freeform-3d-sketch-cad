@@ -133,12 +133,20 @@ export class UIController {
       this.app.toggleMirrorAxis('x');
     });
 
-    // Pen draw modes (Solid / Ribbon / Wire)
+    // Pen draw modes (Solid / Ribbon / Cut / Wire) & 2D shape tools (Freehand / Rect / Circle / Line)
     document.querySelectorAll('[data-pen-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.app.setPenMode(btn.dataset.penMode);
         this.closeMenus?.();
       });
+    });
+    document.querySelectorAll('[data-draw-shape]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.app.setDrawShape(btn.dataset.drawShape);
+      });
+    });
+    document.getElementById('btn-quick-snap')?.addEventListener('click', () => {
+      this.app.toggleSnapEnabled();
     });
 
     // 3D Snap & Auto-Chain toggles
@@ -473,6 +481,11 @@ export class UIController {
     document.querySelectorAll('[data-pen-mode]').forEach((btn) => {
       btn.setAttribute('aria-pressed', String(btn.dataset.penMode === (state.penMode || 'solid')));
     });
+    document.querySelectorAll('[data-draw-shape]').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.drawShape === (state.drawShape || 'freehand')));
+    });
+    const quickSnap = document.getElementById('btn-quick-snap');
+    if (quickSnap) quickSnap.setAttribute('aria-pressed', String(Boolean(state.snapEnabled)));
     document.getElementById('mirror-merge-btn').setAttribute('aria-pressed', String(state.mirror.merge));
     document.getElementById('material-select').value = state.materialMode;
     document.getElementById('btn-finger-draw').setAttribute('aria-pressed', String(state.fingerDraw));
@@ -974,16 +987,22 @@ export class UIController {
 
     const solidActions2 = document.createElement('div');
     solidActions2.className = 'action-stack';
+    const faceSkBtn = document.createElement('button');
+    faceSkBtn.type = 'button';
+    faceSkBtn.id = 'btn-sketch-on-face';
+    faceSkBtn.textContent = 'Sketch on Face';
+    faceSkBtn.title = 'Click any face to lock workplane & look flat at it';
+    faceSkBtn.addEventListener('click', () => this.app.setTool('facesketch'));
     const flatBtn = document.createElement('button');
     flatBtn.type = 'button';
     flatBtn.id = 'btn-solid-layflat';
-    flatBtn.textContent = 'Lay Flat (F)';
+    flatBtn.textContent = 'Lay Flat';
     flatBtn.addEventListener('click', () => this.app.setTool('layflat'));
     const boltBtn = document.createElement('button');
     boltBtn.type = 'button';
     boltBtn.textContent = 'Bolt Holes (M2–M5)';
     boltBtn.addEventListener('click', () => this.toggleFastenerPanel(true));
-    solidActions2.append(flatBtn, boltBtn);
+    solidActions2.append(faceSkBtn, flatBtn, boltBtn);
     this.inspectorContent.appendChild(solidActions2);
 
     // Pattern / Array controls tucked inside collapsible Advanced section

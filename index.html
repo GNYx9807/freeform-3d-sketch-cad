@@ -65,6 +65,7 @@
           <button type="button" class="pill-btn" data-plane="YZ" aria-pressed="false" title="Side plane (YZ)">YZ</button>
           <button type="button" class="pill-btn look-btn" id="btn-look-at-plane" title="Look perpendicular to active workplane">Look <span class="kbd-hint">(V)</span></button>
           <button type="button" class="pill-btn axis-x" id="btn-quick-mirror-x" aria-pressed="false" title="Live Mirror X symmetry">Mirror X</button>
+          <button type="button" class="pill-btn" id="btn-quick-snap" aria-pressed="true" title="Toggle Magnetic Feature-Edge & Grid Snap">Snap</button>
           <span id="surface-lock-badge" class="surface-badge" hidden>Surface</span>
         </div>
 
@@ -209,11 +210,31 @@
           <span id="hud-plane">Plane: XZ</span>
         </div>
 
-        <!-- Compact pen mode pill bar shown in Draw tool -->
-        <div id="pen-mode-bar" class="pen-mode-bar" role="group" aria-label="Pen draw mode">
+        <!-- Zero-WebGL CSS 3D Interactive ViewCube + One-Tap 3D Home -->
+        <div id="viewcube-widget" class="viewcube-widget" aria-label="3D ViewCube orientation control">
+          <div class="viewcube-scene">
+            <div class="viewcube-cube">
+              <button type="button" class="vc-face vc-front" data-view-face="FRONT" title="Flat Front View (XY)">FRONT</button>
+              <button type="button" class="vc-face vc-back" data-view-face="BACK" title="Flat Back View (XY)">BACK</button>
+              <button type="button" class="vc-face vc-right" data-view-face="RIGHT" title="Flat Right View (YZ)">RIGHT</button>
+              <button type="button" class="vc-face vc-left" data-view-face="LEFT" title="Flat Left View (YZ)">LEFT</button>
+              <button type="button" class="vc-face vc-top" data-view-face="TOP" title="Flat Top View (XZ)">TOP</button>
+              <button type="button" class="vc-face vc-bottom" data-view-face="BOTTOM" title="Flat Bottom View (XZ)">BOTTOM</button>
+            </div>
+          </div>
+          <button type="button" id="btn-viewcube-3d" class="vc-home-btn" title="Return to 3D Isometric View">3D</button>
+        </div>
+
+        <!-- Compact pen mode + 2D shape bar shown in Draw tool -->
+        <div id="pen-mode-bar" class="pen-mode-bar" role="group" aria-label="Pen draw mode and shapes">
           <button type="button" class="pill-btn" data-pen-mode="solid" aria-pressed="true" title="Auto-Solid: closed shape becomes instant 3D solid">Solid</button>
           <button type="button" class="pill-btn" data-pen-mode="ribbon" aria-pressed="false" title="Ribbon: open or closed 3D strip/frame">Ribbon</button>
           <button type="button" class="pill-btn pen-cut-btn" data-pen-mode="cut" aria-pressed="false" title="Instant Cut: draw on a solid to carve a hole or recess">Cut</button>
+          <span class="bar-divider" aria-hidden="true"></span>
+          <button type="button" class="pill-btn shape-btn" data-draw-shape="freehand" aria-pressed="true" title="Freehand organic sketch">Freehand</button>
+          <button type="button" class="pill-btn shape-btn" data-draw-shape="rect" aria-pressed="false" title="Drag corner-to-corner Rectangle">Rect</button>
+          <button type="button" class="pill-btn shape-btn" data-draw-shape="circle" aria-pressed="false" title="Drag center-to-radius Circle">Circle</button>
+          <button type="button" class="pill-btn shape-btn" data-draw-shape="line" aria-pressed="false" title="Tap point-to-point Line / Polygon">Line</button>
           <button type="button" class="pill-btn" id="btn-pen-ref-image" title="Trace Photo">Photo</button>
         </div>
 

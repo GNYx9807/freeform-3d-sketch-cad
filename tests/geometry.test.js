@@ -29,6 +29,8 @@ import { findClosestPointOnSegment3D, extractFeatureEdges } from '../src/interac
 import { computeSolidPushPullAnchor } from '../src/interaction/pushPullGizmo.js';
 import { sliceSolidWithCurve } from '../src/modeling/sliceTool.js';
 import { computeCalibrationScaleFactor } from '../src/scene/referenceImage.js';
+import { buildRectPoints2D, buildCirclePoints2D, snapPoint2DToGrid } from '../src/sketch/shapes2d.js';
+import { getViewCubePose } from '../src/ui/ViewCube.js';
 
 const XZ_PLANE = {
   origin: new THREE.Vector3(0, 0, 0),
@@ -1424,4 +1426,78 @@ test('One-tap Hollow (2.0 mm wall) produces a watertight open-top shell', () => 
   assert.ok(a.volumeCm3 > 1 && a.volumeCm3 < origVol * 0.65, 'Hollow shell must significantly reduce interior volume');
   hollow.dispose();
   block.dispose();
+});
+
+test('Rect & Circle 2D shape builders produce exact-dimension watertight 3D solids', () => {
+  const rect = buildRectPoints2D({ x: -20, y: -15 }, { x: 20, y: 15 });
+  assert.equal(rect.width, 40);
+  assert.equal(rect.height, 30);
+  assert.equal(rect.label, '40.0 × 30.0 mm');
+
+  const rectGeo = createExtrudeGeometry(rect.points, XZ_PLANE, { height: 6, bevel: 0 });
+  const aRect = analyzeManifold(rectGeo);
+  assert.equal(aRect.openEdges, 0);
+  assert.equal(aRect.nonManifoldEdges, 0);
+  assert.ok(Math.abs(aRect.boundingBox.width - 40) < 0.05);
+  assert.ok(Math.abs(aRect.boundingBox.depth - 30) < 0.05);
+  assert.ok(Math.abs(aRect.boundingBox.height - 6) < 0.05);
+  rectGeo.dispose();
+
+  const circle = buildCirclePoints2D({ x: 0, y: 0 }, { x: 12, y: 0 }, 48);
+  assert.equal(circle.radius, 12);
+  assert.equal(circle.diameter, 24);
+  assert.equal(circle.label, 'Ø 24.0 mm');
+
+  const circGeo = createExtrudeGeometry(circle.points, XZ_PLANE, { height: 10, bevel: 0 });
+  const aCirc = analyzeManifold(circGeo);
+  assert.equal(aCirc.openEdges, 0);
+  assert.equal(aCirc.nonManifoldEdges, 0);
+  assert.ok(Math.abs(aCirc.boundingBox.width - 24) < 0.15);
+  assert.ok(Math.abs(aCirc.boundingBox.height - 10) < 0.05);
+  circGeo.dispose();
+});
+
+test('Line closed polygon points extrude into a clean watertight 3D solid', () => {
+  const lShape = [
+    { x: 0, y: 0 },
+    { x: 40, y: 0 },
+    { x: 40, y: 15 },
+    { x: 15, y: 15 },
+    { x: 15, y: 35 },
+    { x: 0, y: 35 },
+  ];
+  const geo = createExtrudeGeometry(lShape, XZ_PLANE, { height: 8, bevel: 0 });
+  const a = analyzeManifold(geo);
+  assert.equal(a.openEdges, 0);
+  assert.equal(a.nonManifoldEdges, 0);
+  // Area = 40*15 + 15*20 = 900 mm^2 -> Volume = 900 * 8 = 7200 mm^3 = 7.2 cm^3
+  assert.ok(Math.abs(a.volumeCm3 - 7.2) < 0.05, `Expected 7.2 cm³, got ${a.volumeCm3}`);
+  geo.dispose();
+});
+
+test('ViewCube face mapping returns exact perpendicular camera pose and matching workplane', () => {
+  const cases = [
+    { face: 'FRONT',  plane: 'XY', expectedLook: [0, 0, -1] },
+    { face: 'BACK',   plane: 'XY', expectedLook: [0, 0, 1] },
+    { face: 'RIGHT',  plane: 'YZ', expectedLook: [-1, 0, 0] },
+    { face: 'LEFT',   plane: 'YZ', expectedLook: [1, 0, 0] },
+    { face: 'TOP',    plane: 'XZ', expectedLook: [0, -1, 0] },
+    { face: 'BOTTOM', plane: 'XZ', expectedLook: [0, 1, 0] },
+  ];
+
+  for (const c of cases) {
+    const pose = getViewCubePose(c.face, new THREE.Vector3(0, 0, 0), 160);
+    assert.equal(pose.planeMode, c.plane, `${c.face} must lock to ${c.plane}`);
+    const expected = new THREE.Vector3(...c.expectedLook);
+    assert.ok(pose.lookDir.dot(expected) > 0.9999, `${c.face} lookDir mismatch`);
+  }
+
+  const iso = getViewCubePose('ISO', new THREE.Vector3(0, 0, 0), 160);
+  assert.equal(iso.planeMode, 'auto');
+  assert.ok(iso.position.x > 0 && iso.position.y > 0 && iso.position.z > 0);
+});
+
+test('2D Grid Snap quantizes coordinates cleanly to 5 mm grid', () => {
+  assert.deepEqual(snapPoint2DToGrid({ x: 12.3, y: -7.6 }, 5), { x: 10, y: -10 });
+  assert.deepEqual(snapPoint2DToGrid({ x: 12.6, y: 2.4 }, 5), { x: 15, y: 0 });
 });

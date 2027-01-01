@@ -784,14 +784,107 @@ button svg {
   transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 4px;
+  max-width: calc(100vw - 24px);
   padding: 4px 6px;
-  background: rgba(17, 24, 39, 0.88);
+  background: rgba(17, 24, 39, 0.9);
   border: 1px solid var(--border-strong);
-  border-radius: 999px;
+  border-radius: 16px;
   backdrop-filter: blur(10px);
   box-shadow: var(--shadow);
   z-index: 25;
+}
+
+.bar-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--border-strong);
+  margin: 0 2px;
+}
+
+/* Zero-WebGL CSS 3D Interactive ViewCube */
+.viewcube-widget {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  z-index: 24;
+  user-select: none;
+}
+
+.viewcube-scene {
+  width: 76px;
+  height: 76px;
+  perspective: 320px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.viewcube-cube {
+  position: relative;
+  width: 54px;
+  height: 54px;
+  transform-style: preserve-3d;
+  transform: translateZ(-36px);
+}
+
+.vc-face {
+  position: absolute;
+  inset: 0;
+  width: 54px;
+  height: 54px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(20, 27, 41, 0.9);
+  border: 1.5px solid #475569;
+  border-radius: 4px;
+  color: #e2e8f0;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  backface-visibility: hidden;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.vc-face:hover {
+  background: rgba(37, 99, 235, 0.85);
+  border-color: #93c5fd;
+  color: #fff;
+}
+
+.vc-front  { transform: rotateY(0deg) translateZ(27px); }
+.vc-back   { transform: rotateY(180deg) translateZ(27px); }
+.vc-right  { transform: rotateY(90deg) translateZ(27px); }
+.vc-left   { transform: rotateY(-90deg) translateZ(27px); }
+.vc-top    { transform: rotateX(90deg) translateZ(27px); }
+.vc-bottom { transform: rotateX(-90deg) translateZ(27px); }
+
+.vc-home-btn {
+  min-width: 44px;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(17, 24, 39, 0.9);
+  border: 1px solid #38bdf8;
+  color: #e0f2fe;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+}
+
+.vc-home-btn:hover {
+  background: #2563eb;
+  color: #fff;
 }
 
 .pen-mode-bar[hidden] {
