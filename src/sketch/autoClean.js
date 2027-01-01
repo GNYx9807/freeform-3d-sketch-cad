@@ -744,3 +744,63 @@ export function smoothOrganicStroke(rawPoints2D, options = {}) {
     points: cleanPoints.map((p) => ({ x: p.x, y: p.y })),
   };
 }
+
+function orient2D(a, b, c) {
+  return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+function onSegment2D(a, b, p, eps = 1e-6) {
+  return (
+    Math.min(a.x, b.x) - eps <= p.x &&
+    p.x <= Math.max(a.x, b.x) + eps &&
+    Math.min(a.y, b.y) - eps <= p.y &&
+    p.y <= Math.max(a.y, b.y) + eps
+  );
+}
+
+function segmentsIntersect2D(a, b, c, d, eps = 1e-6) {
+  const o1 = orient2D(a, b, c);
+  const o2 = orient2D(a, b, d);
+  const o3 = orient2D(c, d, a);
+  const o4 = orient2D(c, d, b);
+
+  if (((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) &&
+      ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) {
+    return true;
+  }
+
+  if (Math.abs(o1) <= eps && onSegment2D(a, b, c, eps)) return true;
+  if (Math.abs(o2) <= eps && onSegment2D(a, b, d, eps)) return true;
+  if (Math.abs(o3) <= eps && onSegment2D(c, d, a, eps)) return true;
+  if (Math.abs(o4) <= eps && onSegment2D(c, d, b, eps)) return true;
+  return false;
+}
+
+/**
+ * Returns true if any two non-adjacent segments of a 2D polyline/polygon cross or overlap.
+ * Adjacent segments (including wrap-around when `closed` is true) are ignored.
+ */
+export function hasSelfIntersection2D(points2D, closed = true) {
+  if (!points2D || points2D.length < 4) return false;
+  const n = points2D.length;
+  const segCount = closed ? n : n - 1;
+
+  for (let i = 0; i < segCount; i++) {
+    const a = points2D[i];
+    const b = points2D[(i + 1) % n];
+    if (dist2(a, b) < 1e-5) continue;
+
+    for (let j = i + 2; j < segCount; j++) {
+      // Skip wrap-around adjacent pair (last edge & first edge)
+      if (closed && i === 0 && j === segCount - 1) continue;
+      const c = points2D[j];
+      const d = points2D[(j + 1) % n];
+      if (dist2(c, d) < 1e-5) continue;
+
+      if (segmentsIntersect2D(a, b, c, d)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}

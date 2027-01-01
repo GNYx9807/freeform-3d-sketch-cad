@@ -270,9 +270,9 @@ export class SketchSnapManager {
       endpoint: 'Endpoint',
       midpoint: 'Midpoint',
       vertex: 'Vertex',
-      curve: 'Eğri',
-      edge: 'Kenar',
-      surface: 'Yüzey',
+      curve: 'Curve',
+      edge: 'Edge',
+      surface: 'Surface',
     };
     this.el.className = `snap-indicator snap-${snap.kind}`;
     const label = labelMap[snap.kind] || 'Snap';

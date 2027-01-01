@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { ensureCCW, dist2 } from '../sketch/autoClean.js';
+import { ensureCCW, dist2, hasSelfIntersection2D } from '../sketch/autoClean.js';
 import { ensureOutwardNormals, ensureUVAttribute, normalizePlane } from './manifold.js';
 
 function cleanContour2D(points2D) {
@@ -101,6 +101,9 @@ export function createExtrudeGeometry(points2D, plane, options = {}) {
   const contour = cleanContour2D(points2D);
   if (contour.length < 3) {
     throw new Error('Need at least 3 valid contour points to extrude.');
+  }
+  if (hasSelfIntersection2D(contour, true)) {
+    throw new Error('Outline crosses itself — draw a simple closed loop or switch to Ribbon mode.');
   }
 
   const pNorm = normalizePlane(plane);

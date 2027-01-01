@@ -6,6 +6,19 @@ const DB_VERSION = 1;
 const STORE_NAME = 'sessions';
 const SESSION_KEY = 'latest';
 
+/**
+ * Requests persistent browser storage so iPadOS/Safari is less likely to evict IndexedDB autosaves.
+ * Fails silently when unsupported.
+ */
+export async function requestPersistentStorage() {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+      return await navigator.storage.persist();
+    }
+  } catch {}
+  return null;
+}
+
 function openIndexedDB() {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined' || !indexedDB) {

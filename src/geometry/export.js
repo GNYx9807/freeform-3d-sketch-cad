@@ -1,6 +1,40 @@
 import * as THREE from 'three';
 import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
+import { analyzeManifold } from './manifold.js';
+
+/**
+ * Checks whether all meshes/geometries are strictly watertight (printable without repair).
+ */
+export function evaluateExportPrintReadiness(items) {
+  let triangleCount = 0;
+  let openEdges = 0;
+  let nonManifoldEdges = 0;
+
+  for (const item of items) {
+    let temp = null;
+    if (item instanceof THREE.Mesh) {
+      item.updateWorldMatrix(true, false);
+      temp = item.geometry.clone();
+      temp.applyMatrix4(item.matrixWorld);
+    } else if (item instanceof THREE.BufferGeometry) {
+      temp = item.clone();
+    }
+    if (!temp) continue;
+    const a = analyzeManifold(temp);
+    temp.dispose();
+    triangleCount += a.triangleCount;
+    openEdges += a.openEdges;
+    nonManifoldEdges += a.nonManifoldEdges;
+  }
+
+  return {
+    printable: triangleCount > 0 && openEdges === 0 && nonManifoldEdges === 0,
+    openEdges,
+    nonManifoldEdges,
+    triangleCount,
+  };
+}
 
 /**
  * Exports one or more Three.js Meshes or BufferGeometries to a Binary STL ArrayBuffer (mm scale).

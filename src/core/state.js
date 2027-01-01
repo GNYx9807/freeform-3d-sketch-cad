@@ -331,6 +331,7 @@ export class AppState {
 
     return {
       version: 1,
+      schemaVersion: '2.4.1',
       app: 'Freeform 3D Sketch CAD',
       mirror: { ...this.mirror },
       materialMode: this.materialMode,

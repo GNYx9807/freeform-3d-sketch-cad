@@ -846,6 +846,61 @@ button svg {
   font-size: 11px;
 }
 
+/* Progressive Disclosure & Touch Keyboard Hint Suppression */
+@media (pointer: coarse) {
+  .kbd-hint {
+    display: none;
+  }
+}
+
+.menu-advanced summary,
+.advanced-section summary,
+.advanced-details summary {
+  cursor: pointer;
+  user-select: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 5px 6px;
+  border-radius: 6px;
+  list-style: none;
+}
+
+.menu-advanced summary:hover,
+.advanced-section summary:hover,
+.advanced-details summary:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.menu-advanced summary::before,
+.advanced-section summary::before,
+.advanced-details summary::before {
+  content: '▸ ';
+}
+
+.menu-advanced[open] summary::before,
+.advanced-section[open] summary::before,
+.advanced-details[open] summary::before {
+  content: '▾ ';
+}
+
+.advanced-section,
+.advanced-details {
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+  padding-top: 4px;
+}
+
+.advanced-section .popover-section {
+  padding-top: 6px;
+}
+
+.advanced-details .metrics-grid,
+.advanced-details .array-box {
+  margin-top: 6px;
+}
+
 .reticle-height-label {
   position: absolute;
   top: 0;

@@ -96,7 +96,23 @@ export function sliceSolidWithCurve(solidGeometry, solidMatrix, points2D, viewPl
   ) {
     partA?.dispose();
     partB?.dispose();
-    return { sliced: false, reason: 'Kesim çizgisi katıyı ikiye bölmedi.' };
+    return { sliced: false, reason: 'Slice line did not split the solid.' };
+  }
+
+  // Watertight guard: revert cleanly if either half has open or non-manifold edges
+  if (
+    analysisA.openEdges > 0 ||
+    analysisA.nonManifoldEdges > 0 ||
+    analysisB.openEdges > 0 ||
+    analysisB.nonManifoldEdges > 0
+  ) {
+    partA.dispose();
+    partB.dispose();
+    return {
+      sliced: false,
+      reverted: true,
+      reason: 'Operation created open edges and was reverted to keep your model printable. Try a slightly different cut angle or overlap.',
+    };
   }
 
   return {

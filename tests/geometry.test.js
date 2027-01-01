@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 
-import { autoCleanSketch, smoothOrganicStroke, generatePointsFromParams } from '../src/sketch/autoClean.js';
+import { autoCleanSketch, smoothOrganicStroke, generatePointsFromParams, hasSelfIntersection2D } from '../src/sketch/autoClean.js';
 import { analyzeManifold } from '../src/geometry/manifold.js';
 import { createExtrudeGeometry } from '../src/geometry/extrude.js';
 import { createTubeGeometry, createRibbonGeometry } from '../src/geometry/tube.js';
 import { createLoftGeometry } from '../src/geometry/loft.js';
 import { performBoolean } from '../src/geometry/boolean.js';
 import { createMirroredGeometry } from '../src/geometry/mirror.js';
-import { buildBinarySTL } from '../src/geometry/export.js';
+import { buildBinarySTL, evaluateExportPrintReadiness } from '../src/geometry/export.js';
 import { createShellGeometry } from '../src/geometry/shell.js';
 import { applyLayFlatToSolid, computeLayFlatQuaternion, computeSolidWorldBBox } from '../src/geometry/layFlat.js';
 import { build3MF, readZipEntries } from '../src/geometry/export3mf.js';
@@ -1157,4 +1157,93 @@ test('2-point Reference Image calibration computes exact mm scale factor', () =>
 
   assert.equal(computeCalibrationScaleFactor({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }, 50).valid, false);
   assert.equal(computeCalibrationScaleFactor({ x: 0, y: 0, z: 0 }, { x: 10, y: 0, z: 0 }, 0).valid, false);
+});
+
+test('Self-Intersection Guard detects figure-8 loop and blocks invalid extrude', () => {
+  const figure8 = [
+    { x: -20, y: -15 },
+    { x: 0, y: 0 },
+    { x: 20, y: 15 },
+    { x: 20, y: -15 },
+    { x: 0, y: 0 },
+    { x: -20, y: 15 },
+  ];
+  assert.equal(hasSelfIntersection2D(figure8, true), true);
+  assert.throws(
+    () => createExtrudeGeometry(figure8, XZ_PLANE, { height: 6 }),
+    /Outline crosses itself/
+  );
+
+  // Simple square must NOT trigger false positive
+  const square = [
+    { x: -10, y: -10 },
+    { x: 10, y: -10 },
+    { x: 10, y: 10 },
+    { x: -10, y: 10 },
+  ];
+  assert.equal(hasSelfIntersection2D(square, true), false);
+});
+
+test('Hairpin Ribbon turn bevels safely and stays watertight', () => {
+  const hairpin = [
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(30, 0, 0),
+    new THREE.Vector3(2, 0, 1.5), // sharp ~177° hairpin reversal
+  ];
+  const geo = createRibbonGeometry(hairpin, { width: 4, thickness: 4, profile: 'rectangular', closed: false, planeNormal: XZ_PLANE.normal });
+  const a = analyzeManifold(geo);
+  assert.equal(a.openEdges, 0, 'Hairpin ribbon must have 0 open edges');
+  assert.equal(a.nonManifoldEdges, 0, 'Hairpin ribbon must have 0 non-manifold edges');
+  assert.ok(a.volumeCm3 > 0.1, 'Hairpin ribbon must have positive volume');
+
+  const pos = geo.getAttribute('position');
+  for (let i = 0; i < pos.count; i++) {
+    assert.ok(Number.isFinite(pos.getX(i)) && Number.isFinite(pos.getY(i)) && Number.isFinite(pos.getZ(i)));
+    assert.ok(Math.abs(pos.getX(i)) < 100 && Math.abs(pos.getZ(i)) < 100);
+  }
+});
+
+test('Project .f3d.json round-trip preserves schemaVersion 2.4.1 and rejects corrupt payloads', () => {
+  const st = new AppState();
+  st.sketches.set('sk_p1', {
+    id: 'sk_p1',
+    name: 'Loop 1',
+    visible: true,
+    type: 'circle',
+    closed: true,
+    is3DPolyline: false,
+    mode: 'clean',
+    snapStrength: 1,
+    confidence: 0.99,
+    params: { cx: 0, cy: 0, radius: 12 },
+    plane: { ...XZ_PLANE, label: 'XZ' },
+    rawPoints: [{ x: 12, y: 0 }, { x: 0, y: 12 }, { x: -12, y: 0 }],
+    cleanPoints: [{ x: 12, y: 0 }, { x: 0, y: 12 }, { x: -12, y: 0 }],
+    points: [{ x: 12, y: 0 }, { x: 0, y: 12 }, { x: -12, y: 0 }],
+  });
+  const exported = st.exportProjectJSON();
+  assert.equal(exported.schemaVersion, '2.4.1');
+
+  const restored = sanitizeSnapshot(JSON.parse(JSON.stringify(exported)));
+  assert.equal(restored.valid, true);
+  assert.equal(restored.sketches.length, 1);
+  assert.equal(restored.sketches[0].id, 'sk_p1');
+
+  const corrupt = sanitizeSnapshot({ bad: true });
+  assert.equal(corrupt.valid, false);
+});
+
+test('Export print-readiness guard flags open edges and passes watertight solids', () => {
+  const goodBox = new THREE.BoxGeometry(20, 20, 20);
+  const goodCheck = evaluateExportPrintReadiness([goodBox]);
+  assert.equal(goodCheck.printable, true);
+  assert.equal(goodCheck.openEdges, 0);
+  goodBox.dispose();
+
+  // Open single plane has 4 open boundary edges
+  const openPlane = new THREE.PlaneGeometry(20, 20);
+  const badCheck = evaluateExportPrintReadiness([openPlane]);
+  assert.equal(badCheck.printable, false);
+  assert.ok(badCheck.openEdges > 0);
+  openPlane.dispose();
 });

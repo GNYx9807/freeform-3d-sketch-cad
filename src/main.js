@@ -1,7 +1,7 @@
 import './styles.css';
 import * as THREE from 'three';
 import { AppState, nextId, syncIdCounter, sanitizeSnapshot, serializePlane, deserializePlane } from './core/state.js';
-import { autoCleanSketch, smoothOrganicStroke, generatePointsFromParams, ensureCCW, boundingBox2D } from './sketch/autoClean.js';
+import { autoCleanSketch, smoothOrganicStroke, generatePointsFromParams, ensureCCW, boundingBox2D, hasSelfIntersection2D } from './sketch/autoClean.js';
 import { createExtrudeGeometry } from './geometry/extrude.js';
 import { createTubeGeometry, createRibbonGeometry } from './geometry/tube.js';
 import { sliceSolidWithCurve } from './modeling/sliceTool.js';
@@ -12,7 +12,7 @@ import { createMirroredGeometry, getActiveMirrorCombos } from './geometry/mirror
 import { analyzeManifold, plane2DTo3D } from './geometry/manifold.js';
 import { createShellGeometry } from './geometry/shell.js';
 import { applyLayFlatToSolid, dropSolidToBed, alignSolids } from './geometry/layFlat.js';
-import { buildBinarySTL, exportGLB, downloadArrayBuffer } from './geometry/export.js';
+import { buildBinarySTL, exportGLB, downloadArrayBuffer, evaluateExportPrintReadiness } from './geometry/export.js';
 import { build3MF } from './geometry/export3mf.js';
 import { importMeshFile, parseSTLBuffer, parseOBJText } from './geometry/importMesh.js';
 import { resizeSketchToDimension, resizeSolidAnchored, scaleSolidToMeasuredDistance } from './geometry/dimensions.js';
@@ -22,7 +22,7 @@ import { getSketchWorldPoints, tryAutoChainSketch } from './sketch/chain.js';
 import { buildAIContextPrompt } from './ai/designSchema.js';
 import { reconstructDesign } from './ai/reconstructor.js';
 import { McpBridgeClient } from './bridge/mcpClient.js';
-import { AutosaveManager } from './storage/autosave.js';
+import { AutosaveManager, requestPersistentStorage } from './storage/autosave.js';
 import { FloatingNumpad } from './ui/floatingNumpad.js';
 import { SceneManager } from './scene/SceneManager.js';
 import { InputRouter } from './interaction/inputRouter.js';
@@ -97,15 +97,15 @@ class SketchCADApp {
       onContextLost: () => {
         this.autosave?.flush?.();
         showFatalRecoveryOverlay(
-          'WebGL Bağlamı Kaybedildi',
-          'Tarayıcı bellek baskısı veya arka plana alma nedeniyle 3D grafik bağlamını durdurdu. Çiziminiz otomatik kaydedildi.'
+          'WebGL Context Lost',
+          'Browser paused 3D rendering due to memory pressure or backgrounding. Your latest drawing is saved locally.'
         );
       },
       onContextRestored: () => {
         hideFatalRecoveryOverlay();
         this.refreshUI();
         this.sceneMgr.requestRender();
-        this.ui.showToast('3D grafik bağlamı geri yüklendi.');
+        this.ui.showToast('3D graphics context restored.');
       },
     });
 
@@ -218,7 +218,8 @@ class SketchCADApp {
     // Tablet floating numpad for numeric mm inputs (suppresses OS virtual keyboard)
     this.numpad = new FloatingNumpad();
 
-    // IndexedDB autosave with tab-hide / pagehide flush
+    // IndexedDB autosave with tab-hide / pagehide flush + persistent storage request
+    requestPersistentStorage();
     this.autosave = new AutosaveManager({
       delayMs: 800,
       onSaved: (ts) => this.ui.updateAutosaveStatus(ts),
@@ -246,7 +247,7 @@ class SketchCADApp {
       try {
         sessionStorage.removeItem(BOOT_FLAG_KEY);
       } catch {}
-      this.ui.showToast('Önceki oturum bozuk olduğu için sıfırlandı', 5000);
+      this.ui.showToast('Previous session was corrupted and has been reset', 5000);
       return;
     }
 
@@ -274,7 +275,7 @@ class SketchCADApp {
           this.refreshUI();
           this.ui.updateAutosaveStatus(clean.updatedAt);
           if (clean.skippedCount > 0) {
-            this.ui.showToast(`Son oturum kurtarıldı (${clean.skippedCount} bozuk öğe atlandı).`, 5000);
+            this.ui.showToast(`Previous session restored (${clean.skippedCount} corrupted items skipped).`, 5000);
           } else {
             this.ui.showRecoveryBanner(5000);
           }
@@ -291,7 +292,7 @@ class SketchCADApp {
         try {
           sessionStorage.removeItem(BOOT_FLAG_KEY);
         } catch {}
-        this.ui.showToast('Önceki oturum bozuk olduğu için sıfırlandı', 5000);
+        this.ui.showToast('Previous session was corrupted and has been reset', 5000);
         return;
       }
     } catch {
@@ -302,7 +303,7 @@ class SketchCADApp {
       try {
         sessionStorage.removeItem(BOOT_FLAG_KEY);
       } catch {}
-      this.ui.showToast('Önceki oturum bozuk olduğu için sıfırlandı', 5000);
+      this.ui.showToast('Previous session was corrupted and has been reset', 5000);
       return;
     }
 
@@ -403,11 +404,15 @@ class SketchCADApp {
       ? smoothOrganicStroke(rawPts2D, { autoClose: penMode !== 'ribbon' })
       : autoCleanSketch(rawPts2D, { snapStrength: 1.0 });
 
-    // Instant 3D Mode 1: Katı (Auto-Solid)
+    // Instant 3D Mode 1: Solid (Auto-Solid)
     if (penMode === 'solid') {
       const pts = result.cleanPoints || result.points;
       const bb = pts.length >= 2 ? boundingBox2D(pts) : { width: 0, height: 0 };
       if (result.closed && pts.length >= 3 && bb.width > 1.5 && bb.height > 1.5) {
+        if (hasSelfIntersection2D(rawPts2D, true) || hasSelfIntersection2D(pts, true)) {
+          this.ui.showToast('Outline crosses itself — draw a simple closed loop or switch to Ribbon mode.', 4500);
+          return;
+        }
         try {
           const height = this.state.defaultSolidHeight || 6;
           const geo = createExtrudeGeometry(pts, plane, { height, bevel: 0 });
@@ -419,22 +424,23 @@ class SketchCADApp {
             plane: serializePlane(plane),
             hostSolidId: snapInfo?.hostSolidId || null,
           };
-          const solid = this.addSolidWithMirror(`Katı ${this.state.solids.size + 1}`, 'extrude', geo, meta);
+          const solid = this.addSolidWithMirror(`Solid ${this.state.solids.size + 1}`, 'extrude', geo, meta);
           this.state.selectedIds = [solid.id];
           this.state.pushHistory();
           this.refreshUI();
-          this.ui.showToast(`Anında 3D Katı (${height} mm) oluşturuldu.`);
+          this.ui.showToast(`Created instant 3D Solid (${height} mm).`);
           return;
         } catch (err) {
-          this.ui.showToast(`Katı oluşturulamadı: ${err.message}`);
+          this.ui.showToast(err.message);
+          return;
         }
       }
-      // Open/thin stroke in Katı mode gracefully becomes a watertight Şerit
+      // Open/thin stroke in Solid mode gracefully becomes a watertight Ribbon
       this.createRibbonFromPoints(pts, plane, result.closed, snapInfo);
       return;
     }
 
-    // Instant 3D Mode 2: Şerit (Ribbon / Frame)
+    // Instant 3D Mode 2: Ribbon (Frame / Strip)
     if (penMode === 'ribbon') {
       const pts = result.cleanPoints || result.points;
       this.createRibbonFromPoints(pts, plane, result.closed, snapInfo);
@@ -542,14 +548,14 @@ class SketchCADApp {
         plane: serializePlane(plane),
         hostSolidId: snapInfo?.hostSolidId || null,
       };
-      const solid = this.addSolidWithMirror(`Şerit ${this.state.solids.size + 1}`, 'ribbon', geo, meta);
+      const solid = this.addSolidWithMirror(`Ribbon ${this.state.solids.size + 1}`, 'ribbon', geo, meta);
       this.state.selectedIds = [solid.id];
       this.state.pushHistory();
       this.refreshUI();
-      this.ui.showToast(`Anında 3D Şerit (${width}×${thickness} mm) oluşturuldu.`);
+      this.ui.showToast(`Created instant 3D Ribbon (${width}×${thickness} mm).`);
       return solid;
     } catch (err) {
-      this.ui.showToast(`Şerit oluşturulamadı: ${err.message}`);
+      this.ui.showToast(`Ribbon failed: ${err.message}`);
       return null;
     }
   }
@@ -572,7 +578,7 @@ class SketchCADApp {
     sk.mode = 'clean';
     this.state.pushHistory();
     this.refreshUI();
-    this.ui.showToast(`Şekil hizalandı: ${cleaned.type}`);
+    this.ui.showToast(`Snapped shape: ${cleaned.type}`);
   }
 
   updateAutoSolidHeight(solid, newHeight) {
@@ -594,21 +600,27 @@ class SketchCADApp {
           host.scale
         );
         const resultGeo = performBoolean(host.geometry, matHost, cutterGeo, null, 'subtract');
+        const check = analyzeManifold(resultGeo);
+        cutterGeo.dispose();
+        if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+          resultGeo.dispose();
+          this.ui.showToast('Operation created open edges and was reverted to keep your model printable. Try a slightly different cut angle or overlap.', 4500);
+          return;
+        }
         host.geometry.dispose();
         host.geometry = resultGeo;
         host.position.set(0, 0, 0);
         host.rotation.set(0, 0, 0);
         host.scale.set(1, 1, 1);
-        cutterGeo.dispose();
 
         solid.geometry.dispose();
         this.state.solids.delete(solid.id);
         this.state.selectedIds = [host.id];
         this.state.pushHistory();
         this.refreshUI();
-        this.ui.showToast(`Kesme uygulandı (${h} mm).`);
+        this.ui.showToast(`Cut applied (${h} mm).`);
       } catch (err) {
-        this.ui.showToast(`Kesme hatası: ${err.message}`);
+        this.ui.showToast(`Cut failed: ${err.message}`);
       }
       return;
     }
@@ -620,9 +632,9 @@ class SketchCADApp {
       solid.meta.height = h;
       this.state.pushHistory();
       this.refreshUI();
-      this.ui.showToast(`Kalınlık güncellendi: ${h} mm`);
+      this.ui.showToast(`Thickness updated: ${h} mm`);
     } catch (err) {
-      this.ui.showToast(`Kalınlık hatası: ${err.message}`);
+      this.ui.showToast(`Thickness failed: ${err.message}`);
     }
   }
 
@@ -648,9 +660,9 @@ class SketchCADApp {
       solid.meta.profile = profile;
       this.state.pushHistory();
       this.refreshUI();
-      this.ui.showToast(`Şerit güncellendi: ${w} × ${t} mm`);
+      this.ui.showToast(`Ribbon updated: ${w} × ${t} mm`);
     } catch (err) {
-      this.ui.showToast(`Şerit hatası: ${err.message}`);
+      this.ui.showToast(`Ribbon update failed: ${err.message}`);
     }
   }
 
@@ -784,12 +796,18 @@ class SketchCADApp {
             target.scale
           );
           const resultGeo = performBoolean(target.geometry, matA, geo, null, op);
+          const check = analyzeManifold(resultGeo);
+          geo.dispose();
+          if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+            resultGeo.dispose();
+            this.ui.showToast('Operation created open edges and was reverted to keep your model printable. Try a slightly different cut angle or overlap.', 4500);
+            return;
+          }
           target.geometry.dispose();
           target.geometry = resultGeo;
           target.position.set(0, 0, 0);
           target.rotation.set(0, 0, 0);
           target.scale.set(1, 1, 1);
-          geo.dispose();
           this.state.selectedIds = [target.id];
           this.state.pushHistory();
           this.refreshUI();
@@ -863,6 +881,12 @@ class SketchCADApp {
       const matA = new THREE.Matrix4().compose(a.position, new THREE.Quaternion().setFromEuler(a.rotation), a.scale);
       const matB = new THREE.Matrix4().compose(b.position, new THREE.Quaternion().setFromEuler(b.rotation), b.scale);
       const resultGeo = performBoolean(a.geometry, matA, b.geometry, matB, operation);
+      const check = analyzeManifold(resultGeo);
+      if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+        resultGeo.dispose();
+        this.ui.showToast('Operation created open edges and was reverted to keep your model printable. Try a slightly different cut angle or overlap.', 4500);
+        return;
+      }
       a.geometry.dispose();
       b.geometry.dispose();
       this.state.solids.delete(a.id);
@@ -933,7 +957,7 @@ class SketchCADApp {
     if (tool === 'slice') {
       this.state.tool = 'slice';
       this.refreshUI();
-      this.ui.showToast('Kes (Slice) aktif: katının üstünden düz veya kavisli bir çizgi çekin.');
+      this.ui.showToast('Slice active: draw a straight or curved line across a solid.');
       return;
     }
     if (tool === 'fastener') {
@@ -983,7 +1007,7 @@ class SketchCADApp {
   performKnifeSlice(pts2D, viewPlane) {
     const target = this.getSliceTargetSolid();
     if (!target) {
-      this.ui.showToast('Kesilecek görünür bir 3D katı yok.');
+      this.ui.showToast('No visible 3D solid to slice.');
       return null;
     }
     try {
@@ -994,7 +1018,7 @@ class SketchCADApp {
       );
       const res = sliceSolidWithCurve(target.geometry, mat, pts2D, viewPlane);
       if (!res.sliced) {
-        this.ui.showToast(res.reason || 'Kesim çizgisi katıyı ikiye bölmedi.');
+        this.ui.showToast(res.reason || 'Slice line did not split the solid.', res.reverted ? 4500 : 2800);
         return null;
       }
 
@@ -1015,10 +1039,10 @@ class SketchCADApp {
       this.sceneMgr.showSlicePreview(res.partA, res.partB, res.smaller);
       const bar = document.getElementById('slice-bar');
       if (bar) bar.hidden = false;
-      this.ui.showToast('Kesim önizlemesi hazır — tutulacak parçayı seçin.');
+      this.ui.showToast('Slice preview ready — choose which side to keep.');
       return res;
     } catch (err) {
-      this.ui.showToast(`Kesim hatası: ${err.message}`);
+      this.ui.showToast(`Slice failed: ${err.message}`);
       return null;
     }
   }
@@ -1066,7 +1090,7 @@ class SketchCADApp {
     this.state.tool = 'select';
     this.state.pushHistory();
     this.refreshUI();
-    this.ui.showToast(choice === 'keepBoth' ? 'Katı iki su geçirmez parçaya bölündü.' : 'Kesim uygulandı.');
+    this.ui.showToast(choice === 'keepBoth' ? 'Solid split into two watertight parts.' : 'Slice applied.');
   }
 
   async loadReferenceImageFile(file) {
@@ -1076,9 +1100,9 @@ class SketchCADApp {
       const bar = document.getElementById('ref-image-bar');
       if (bar) bar.hidden = false;
       this.sceneMgr.requestRender();
-      this.ui.showToast('Referans fotoğraf eklendi — Ölçekle (2 Nokta) ile mm kalibre edebilirsiniz.');
+      this.ui.showToast('Trace photo added — use Calibrate (2 pts) to scale in mm.');
     } catch (err) {
-      this.ui.showToast(`Fotoğraf yüklenemedi: ${err.message}`);
+      this.ui.showToast(`Could not load photo: ${err.message}`);
     }
   }
 
@@ -1109,7 +1133,7 @@ class SketchCADApp {
     const bar = document.getElementById('ref-image-bar');
     if (bar) bar.hidden = true;
     this.sceneMgr.requestRender();
-    this.ui.showToast('Referans fotoğraf kaldırıldı.');
+    this.ui.showToast('Trace photo removed.');
   }
 
   startReferenceCalibration() {
@@ -1117,7 +1141,7 @@ class SketchCADApp {
     this.calPoints = [];
     this.state.tool = 'calibrateImage';
     this.refreshUI();
-    this.ui.showToast('Fotoğrafta bilinen 1. noktaya tıklayın.');
+    this.ui.showToast('Click the first known point on the photo.');
   }
 
   pickCalibrationPoint(ndc) {
@@ -1130,7 +1154,7 @@ class SketchCADApp {
     this.calPoints = this.calPoints || [];
     this.calPoints.push(pt);
     if (this.calPoints.length === 1) {
-      this.ui.showToast('1. nokta seçildi. Şimdi 2. noktaya tıklayın.');
+      this.ui.showToast('First point set. Now click the second known point.');
       return;
     }
 
@@ -1143,14 +1167,14 @@ class SketchCADApp {
       inp.focus();
       inp.select();
     }
-    this.ui.showToast('İki nokta arası gerçek mm değerini girin.');
+    this.ui.showToast('Enter the real distance in mm between the two points.');
   }
 
   applyReferenceCalibration(targetMm) {
     if (!this.calPoints || this.calPoints.length < 2) return null;
     const res = computeCalibrationScaleFactor(this.calPoints[0], this.calPoints[1], targetMm);
     if (!res.valid) {
-      this.ui.showToast('Geçersiz kalibrasyon noktaları veya mesafe.');
+      this.ui.showToast('Invalid calibration points or distance.');
       return null;
     }
     this.sceneMgr.refImage.applyScaleFactor(res.scaleFactor);
@@ -1158,7 +1182,7 @@ class SketchCADApp {
     this.state.tool = 'sketch';
     this.refreshUI();
     this.sceneMgr.requestRender();
-    this.ui.showToast(`Fotoğraf ${targetMm} mm olarak kalibre edildi (×${res.scaleFactor.toFixed(2)}).`);
+    this.ui.showToast(`Photo calibrated to ${targetMm} mm (×${res.scaleFactor.toFixed(2)}).`);
     return res;
   }
 
@@ -1335,6 +1359,12 @@ class SketchCADApp {
       const matA = new THREE.Matrix4().compose(target.position, new THREE.Quaternion().setFromEuler(target.rotation), target.scale);
       const matB = new THREE.Matrix4().compose(cutter.position, new THREE.Quaternion().setFromEuler(cutter.rotation), cutter.scale);
       const resultGeo = performBoolean(target.geometry, matA, cutter.geometry, matB, 'subtract');
+      const check = analyzeManifold(resultGeo);
+      if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+        resultGeo.dispose();
+        this.ui.showToast('Operation created open edges and was reverted to keep your model printable. Try a slightly different cut angle or overlap.', 4500);
+        return null;
+      }
       target.geometry.dispose();
       target.geometry = resultGeo;
       target.position.set(0, 0, 0);
@@ -1626,19 +1656,31 @@ class SketchCADApp {
   saveProjectJSON() {
     const json = JSON.stringify(this.state.exportProjectJSON(), null, 2);
     const buf = new TextEncoder().encode(json).buffer;
-    downloadArrayBuffer(buf, 'sketch3d-project.json', 'application/json');
-    this.ui.showToast('Saved sketch3d-project.json');
+    downloadArrayBuffer(buf, 'sketch3d-project.f3d.json', 'application/json');
+    this.ui.showToast('Saved sketch3d-project.f3d.json');
   }
 
   async loadProjectFile(file) {
     try {
       const text = await file.text();
       const data = JSON.parse(text);
+      if (!data || typeof data !== 'object' || (!Array.isArray(data.sketches) && !Array.isArray(data.solids))) {
+        this.ui.showToast('Invalid project file — current scene was kept unchanged.', 4000);
+        return false;
+      }
+      const clean = sanitizeSnapshot(data);
+      if (!clean.valid && (data.sketches?.length > 0 || data.solids?.length > 0)) {
+        this.ui.showToast('Invalid project file — current scene was kept unchanged.', 4000);
+        return false;
+      }
       this.loadSnapshot(data);
       this.state.pushHistory();
-      this.ui.showToast(`Loaded ${file.name}`);
-    } catch (err) {
-      this.ui.showToast(`Load failed: ${err.message}`);
+      this.autosave?.flush?.();
+      this.ui.showToast(`Opened ${file.name}`);
+      return true;
+    } catch {
+      this.ui.showToast('Invalid project file — current scene was kept unchanged.', 4000);
+      return false;
     }
   }
 
@@ -1708,19 +1750,54 @@ class SketchCADApp {
     this.ui.showToast(`Rescaled "${solid.name}" by ×${factor}.`);
   }
 
+  confirmExportWithGate(format, meshes, doExportFn) {
+    const readiness = evaluateExportPrintReadiness(meshes);
+    if (readiness.printable) {
+      doExportFn();
+      return;
+    }
+    const overlay = document.getElementById('export-warn-overlay');
+    const msgEl = document.getElementById('export-warn-msg');
+    const anywayBtn = document.getElementById('btn-export-anyway');
+    const cancelBtn = document.getElementById('btn-export-cancel');
+    if (!overlay || !msgEl || !anywayBtn || !cancelBtn) {
+      doExportFn();
+      return;
+    }
+    const issueCount = readiness.openEdges + readiness.nonManifoldEdges;
+    msgEl.textContent = `${issueCount} open/non-manifold edges detected — your slicer may require auto-repair.`;
+    overlay.hidden = false;
+
+    const cleanup = () => {
+      overlay.hidden = true;
+      anywayBtn.onclick = null;
+      cancelBtn.onclick = null;
+    };
+    anywayBtn.onclick = () => {
+      cleanup();
+      doExportFn();
+    };
+    cancelBtn.onclick = () => {
+      cleanup();
+      this.ui.showToast(`${format.toUpperCase()} export canceled.`);
+    };
+  }
+
   exportSTL() {
     const meshes = this.sceneMgr.getVisibleSolidMeshes();
     if (meshes.length === 0) {
       this.ui.showToast('No visible solids to export.');
       return;
     }
-    try {
-      const buf = buildBinarySTL(meshes);
-      downloadArrayBuffer(buf, 'sketch3d-model.stl', 'model/stl');
-      this.ui.showToast(`Exported Binary STL (${(buf.byteLength / 1024).toFixed(1)} KB).`);
-    } catch (err) {
-      this.ui.showToast(`STL export failed: ${err.message}`);
-    }
+    this.confirmExportWithGate('stl', meshes, () => {
+      try {
+        const buf = buildBinarySTL(meshes);
+        downloadArrayBuffer(buf, 'sketch3d-model.stl', 'model/stl');
+        this.ui.showToast(`Exported print-ready watertight .STL (${(buf.byteLength / 1024).toFixed(1)} KB).`);
+      } catch (err) {
+        this.ui.showToast(`STL export failed: ${err.message}`);
+      }
+    });
   }
 
   export3MF() {
@@ -1729,13 +1806,15 @@ class SketchCADApp {
       this.ui.showToast('No visible solids to export.');
       return;
     }
-    try {
-      const buf = build3MF(meshes);
-      downloadArrayBuffer(buf, 'sketch3d-model.3mf', 'model/3mf');
-      this.ui.showToast(`Exported multi-part .3MF (${meshes.length} part(s), ${(buf.byteLength / 1024).toFixed(1)} KB).`);
-    } catch (err) {
-      this.ui.showToast(`.3MF export failed: ${err.message}`);
-    }
+    this.confirmExportWithGate('3mf', meshes, () => {
+      try {
+        const buf = build3MF(meshes);
+        downloadArrayBuffer(buf, 'sketch3d-model.3mf', 'model/3mf');
+        this.ui.showToast(`Exported print-ready watertight .3MF (${meshes.length} part(s), ${(buf.byteLength / 1024).toFixed(1)} KB).`);
+      } catch (err) {
+        this.ui.showToast(`.3MF export failed: ${err.message}`);
+      }
+    });
   }
 
   async exportGLB() {
@@ -1961,11 +2040,11 @@ document.getElementById('btn-fatal-reset')?.addEventListener('click', async () =
 window.addEventListener('error', (e) => {
   // Ignore benign cross-origin script errors without detail
   if (e?.message === 'Script error.') return;
-  showFatalRecoveryOverlay('Uygulama Hatası', e?.error?.stack || e?.message || 'Beklenmeyen hata');
+  showFatalRecoveryOverlay('Application Error', e?.error?.stack || e?.message || 'Unexpected error');
 });
 
 window.addEventListener('unhandledrejection', (e) => {
-  showFatalRecoveryOverlay('Beklenmeyen İşlem Hatası', e?.reason?.stack || e?.reason?.message || String(e?.reason));
+  showFatalRecoveryOverlay('Unexpected Error', e?.reason?.stack || e?.reason?.message || String(e?.reason));
 });
 
 async function bootstrap() {
@@ -1978,7 +2057,7 @@ async function bootstrap() {
   try {
     window.sketchCAD = new SketchCADApp();
   } catch (err) {
-    showFatalRecoveryOverlay('Başlatma Hatası', err?.stack || err?.message || String(err));
+    showFatalRecoveryOverlay('Startup Error', err?.stack || err?.message || String(err));
   }
 }
 

@@ -15,27 +15,34 @@
     <title>Freeform 3D Sketch CAD</title>
     <style>
       html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0b0e14; color: #e8eef7; }
-      #fatal-recovery-overlay[hidden] { display: none; }
-      #fatal-recovery-overlay {
+      #fatal-recovery-overlay[hidden],
+      #export-warn-overlay[hidden] { display: none; }
+      #fatal-recovery-overlay,
+      #export-warn-overlay {
         position: fixed; inset: 0; z-index: 99999; display: flex; align-items: center; justify-content: center;
-        padding: 20px; background: rgba(11, 14, 20, 0.96); font-family: system-ui, -apple-system, sans-serif;
+        padding: 20px; background: rgba(11, 14, 20, 0.94); font-family: system-ui, -apple-system, sans-serif;
       }
-      #fatal-recovery-overlay .recovery-card {
+      #fatal-recovery-overlay .recovery-card,
+      #export-warn-overlay .recovery-card {
         max-width: 420px; width: 100%; background: #141a26; border: 1px solid #334155; border-radius: 14px;
         padding: 20px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6); text-align: center;
       }
-      #fatal-recovery-overlay h1 { margin: 0 0 8px; font-size: 18px; color: #f8fafc; }
-      #fatal-recovery-overlay p { margin: 0 0 12px; font-size: 13px; line-height: 1.45; color: #94a3b8; }
+      #fatal-recovery-overlay h1,
+      #export-warn-overlay h1 { margin: 0 0 8px; font-size: 18px; color: #f8fafc; }
+      #fatal-recovery-overlay p,
+      #export-warn-overlay p { margin: 0 0 12px; font-size: 13px; line-height: 1.45; color: #94a3b8; }
       #fatal-recovery-overlay pre {
         margin: 0 0 16px; padding: 10px; max-height: 120px; overflow: auto; text-align: left;
         background: #0b0f17; border: 1px solid #283348; border-radius: 8px; font-size: 11px; color: #fca5a5;
         white-space: pre-wrap; word-break: break-word;
       }
-      #fatal-recovery-overlay button {
+      #fatal-recovery-overlay button,
+      #export-warn-overlay button {
         width: 100%; min-height: 44px; border: 1px solid #60a5fa; border-radius: 10px;
         background: #2563eb; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer;
       }
-      #fatal-recovery-overlay button.secondary-reset {
+      #fatal-recovery-overlay button.secondary-reset,
+      #export-warn-overlay button.secondary-reset {
         margin-top: 8px; min-height: 36px; border-color: #475569;
         background: transparent; color: #94a3b8; font-size: 12px; font-weight: 500;
       }
@@ -56,8 +63,8 @@
           <button type="button" class="pill-btn" data-plane="XZ" aria-pressed="false" title="Floor plane (XZ)">XZ</button>
           <button type="button" class="pill-btn" data-plane="XY" aria-pressed="false" title="Front plane (XY)">XY</button>
           <button type="button" class="pill-btn" data-plane="YZ" aria-pressed="false" title="Side plane (YZ)">YZ</button>
-          <button type="button" class="pill-btn look-btn" id="btn-look-at-plane" title="Look perpendicular to active workplane (V)">Look (V)</button>
-          <button type="button" class="pill-btn axis-x" id="btn-quick-mirror-x" aria-pressed="false" title="Live Mirror X symmetry">Ayna</button>
+          <button type="button" class="pill-btn look-btn" id="btn-look-at-plane" title="Look perpendicular to active workplane">Look <span class="kbd-hint">(V)</span></button>
+          <button type="button" class="pill-btn axis-x" id="btn-quick-mirror-x" aria-pressed="false" title="Live Mirror X symmetry">Mirror X</button>
           <span id="surface-lock-badge" class="surface-badge" hidden>Surface</span>
         </div>
 
@@ -67,18 +74,21 @@
             <div id="file-menu-popover" class="dropdown-popover" role="menu" hidden>
               <button type="button" class="menu-item" id="btn-new-scene" role="menuitem">New Scene</button>
               <hr class="menu-sep" />
+              <button type="button" class="menu-item" id="btn-save-json" role="menuitem">Save Project (.f3d.json)</button>
+              <button type="button" class="menu-item" id="btn-load-json" role="menuitem">Open Project (.f3d.json)</button>
+              <input type="file" id="file-load-json" accept=".f3d.json,.json,application/json" hidden />
+              <hr class="menu-sep" />
               <button type="button" class="menu-item" id="btn-import-mesh" role="menuitem">Import (.STL / .OBJ)</button>
               <input type="file" id="file-import-mesh" accept=".stl,.obj" hidden />
-              <button type="button" class="menu-item" id="btn-add-ref-image" role="menuitem">Fotoğraf Ekle (Trace)</button>
+              <button type="button" class="menu-item" id="btn-add-ref-image" role="menuitem">Trace Photo</button>
               <input type="file" id="file-ref-image" accept="image/*" hidden />
               <hr class="menu-sep" />
               <button type="button" class="menu-item" id="btn-export-3mf" role="menuitem">Export .3MF (3D Print)</button>
               <button type="button" class="menu-item" id="btn-export-stl" role="menuitem">Export .STL (Binary)</button>
-              <button type="button" class="menu-item" id="btn-export-glb" role="menuitem">Export .GLB</button>
-              <hr class="menu-sep" />
-              <button type="button" class="menu-item" id="btn-save-json" role="menuitem">Save Project (.JSON)</button>
-              <button type="button" class="menu-item" id="btn-load-json" role="menuitem">Load Project (.JSON)</button>
-              <input type="file" id="file-load-json" accept=".json,application/json" hidden />
+              <details class="menu-advanced">
+                <summary>Advanced Export</summary>
+                <button type="button" class="menu-item" id="btn-export-glb" role="menuitem">Export .GLB</button>
+              </details>
               <hr class="menu-sep" />
               <div id="autosave-status" class="menu-meta">Auto-save ready</div>
             </div>
@@ -88,31 +98,9 @@
             <button type="button" class="top-btn" id="btn-more-menu" aria-haspopup="menu" aria-expanded="false" aria-label="More tools and settings">⋯ Menu</button>
             <div id="more-menu-popover" class="dropdown-popover more-popover" role="menu" hidden>
               <div class="popover-section">
-                <span class="popover-heading">Sketch &amp; Plane</span>
-                <div class="popover-row">
-                  <button type="button" class="pill-btn" id="btn-snap-toggle" aria-pressed="true" title="3D Endpoint / Midpoint Snap (Shift+S)">3D Snap</button>
-                  <button type="button" class="pill-btn" id="btn-chain-toggle" aria-pressed="true" title="Auto-Chain connected lines into 3D polylines">Chain</button>
-                </div>
+                <span class="popover-heading">Quick Settings</span>
                 <div class="popover-row">
                   <button type="button" class="pill-btn finger-btn" id="btn-finger-draw" aria-pressed="false" title="Allow touch finger drawing without stylus">Finger Draw</button>
-                </div>
-                <div class="depth-row">
-                  <span class="group-tag">Depth</span>
-                  <button type="button" class="icon-step-btn" id="depth-minus" aria-label="Offset plane -10 mm">−10</button>
-                  <input type="range" id="depth-slider" min="-100" max="100" step="1" value="0" aria-label="Workplane depth offset in millimeters" />
-                  <button type="button" class="icon-step-btn" id="depth-plus" aria-label="Offset plane +10 mm">+10</button>
-                  <button type="button" class="readout-btn" id="depth-reset"><span id="depth-value">0 mm</span></button>
-                </div>
-              </div>
-
-              <div class="popover-section">
-                <span class="popover-heading">Modeling &amp; View</span>
-                <div class="popover-row">
-                  <span class="group-tag">Mirror</span>
-                  <button type="button" class="pill-btn axis-x" data-mirror="x" aria-pressed="false">X</button>
-                  <button type="button" class="pill-btn axis-y" data-mirror="y" aria-pressed="false">Y</button>
-                  <button type="button" class="pill-btn axis-z" data-mirror="z" aria-pressed="false">Z</button>
-                  <button type="button" class="pill-btn" id="mirror-merge-btn" aria-pressed="false">Merge</button>
                 </div>
                 <div class="popover-field">
                   <label for="material-select">Shading</label>
@@ -123,29 +111,59 @@
                     <option value="overhang">Overhang Check</option>
                   </select>
                 </div>
-                <div class="popover-field">
-                  <label for="template-select">Templates</label>
-                  <select id="template-select" class="compact-select">
-                    <option value="" selected disabled>Load scene…</option>
-                    <option value="blank">Blank Canvas</option>
-                    <option value="vase">Loft Vase Profiles</option>
-                    <option value="bracket">Bracket with Cutout</option>
-                    <option value="handle">3D Tube Handle</option>
-                  </select>
-                </div>
-                <div class="popover-row">
-                  <button type="button" class="pill-btn" id="btn-toggle-inspector" aria-pressed="false">Outliner &amp; Inspector</button>
-                  <button type="button" class="pill-btn" id="btn-menu-fasteners">Bolts (M2–M5)</button>
-                </div>
               </div>
 
-              <div class="popover-section">
-                <span class="popover-heading">AI &amp; Bridge</span>
-                <div class="popover-row">
-                  <button type="button" class="pill-btn" id="btn-ai-cleanup" aria-pressed="false">AI Cleanup (JSON)</button>
-                  <span id="mcp-status-badge" class="mcp-badge mcp-offline" title="Click on localhost to connect to local MCP bridge">MCP: Offline</span>
+              <details class="advanced-section" id="menu-advanced-details">
+                <summary>Advanced</summary>
+                <div class="popover-section">
+                  <span class="popover-heading">Sketch &amp; Plane</span>
+                  <div class="popover-row">
+                    <button type="button" class="pill-btn" data-pen-mode="wire" aria-pressed="false" title="Classic wire sketch for Loft and Auto-Chain">Wire Mode</button>
+                    <button type="button" class="pill-btn" id="btn-snap-toggle" aria-pressed="true" title="3D Endpoint / Midpoint Snap">3D Snap</button>
+                    <button type="button" class="pill-btn" id="btn-chain-toggle" aria-pressed="true" title="Auto-Chain connected lines into 3D polylines">Chain</button>
+                  </div>
+                  <div class="depth-row">
+                    <span class="group-tag">Depth</span>
+                    <button type="button" class="icon-step-btn" id="depth-minus" aria-label="Offset plane -10 mm">−10</button>
+                    <input type="range" id="depth-slider" min="-100" max="100" step="1" value="0" aria-label="Workplane depth offset in millimeters" />
+                    <button type="button" class="icon-step-btn" id="depth-plus" aria-label="Offset plane +10 mm">+10</button>
+                    <button type="button" class="readout-btn" id="depth-reset"><span id="depth-value">0 mm</span></button>
+                  </div>
                 </div>
-              </div>
+
+                <div class="popover-section">
+                  <span class="popover-heading">Modeling &amp; Tools</span>
+                  <div class="popover-row">
+                    <span class="group-tag">Mirror</span>
+                    <button type="button" class="pill-btn axis-x" data-mirror="x" aria-pressed="false">X</button>
+                    <button type="button" class="pill-btn axis-y" data-mirror="y" aria-pressed="false">Y</button>
+                    <button type="button" class="pill-btn axis-z" data-mirror="z" aria-pressed="false">Z</button>
+                    <button type="button" class="pill-btn" id="mirror-merge-btn" aria-pressed="false">Merge</button>
+                  </div>
+                  <div class="popover-field">
+                    <label for="template-select">Templates</label>
+                    <select id="template-select" class="compact-select">
+                      <option value="" selected disabled>Load scene…</option>
+                      <option value="blank">Blank Canvas</option>
+                      <option value="vase">Loft Vase Profiles</option>
+                      <option value="bracket">Bracket with Cutout</option>
+                      <option value="handle">3D Tube Handle</option>
+                    </select>
+                  </div>
+                  <div class="popover-row">
+                    <button type="button" class="pill-btn" id="btn-toggle-inspector" aria-pressed="false">Outliner &amp; Inspector</button>
+                    <button type="button" class="pill-btn" id="btn-menu-fasteners">Bolts (M2–M5)</button>
+                  </div>
+                </div>
+
+                <div class="popover-section">
+                  <span class="popover-heading">AI &amp; Bridge</span>
+                  <div class="popover-row">
+                    <button type="button" class="pill-btn" id="btn-ai-cleanup" aria-pressed="false">AI Cleanup (JSON)</button>
+                    <span id="mcp-status-badge" class="mcp-badge mcp-offline" title="Click on localhost to connect to local MCP bridge">MCP: Offline</span>
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
         </div>
@@ -169,9 +187,9 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 16L16 4l4 4L8 20z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 11l2 2m1-4l2 2m-8 3l2 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
               <span>Measure</span>
             </button>
-            <button type="button" class="tool-btn" data-tool="slice" aria-pressed="false" aria-label="Knife Slice (K)" title="Çok Açılı Kesim (K)">
+            <button type="button" class="tool-btn" data-tool="slice" aria-pressed="false" aria-label="Slice" title="Multi-angle knife slice">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20L20 4M14 4l6 6M9 15l-3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <span>Kes</span>
+              <span>Slice</span>
             </button>
           </div>
 
@@ -193,29 +211,28 @@
 
         <!-- Compact pen mode pill bar shown in Draw tool -->
         <div id="pen-mode-bar" class="pen-mode-bar" role="group" aria-label="Pen draw mode">
-          <button type="button" class="pill-btn" data-pen-mode="solid" aria-pressed="true" title="Auto-Solid: closed shape becomes instant 3D solid">Katı</button>
-          <button type="button" class="pill-btn" data-pen-mode="ribbon" aria-pressed="false" title="Ribbon: open or closed 3D strip/frame">Şerit</button>
-          <button type="button" class="pill-btn" data-pen-mode="wire" aria-pressed="false" title="Classic wire sketch for Loft/Auto-Chain">Tel</button>
-          <button type="button" class="pill-btn" id="btn-pen-ref-image" title="Fotoğraf Ekle (Trace)">Foto</button>
+          <button type="button" class="pill-btn" data-pen-mode="solid" aria-pressed="true" title="Auto-Solid: closed shape becomes instant 3D solid">Solid</button>
+          <button type="button" class="pill-btn" data-pen-mode="ribbon" aria-pressed="false" title="Ribbon: open or closed 3D strip/frame">Ribbon</button>
+          <button type="button" class="pill-btn" id="btn-pen-ref-image" title="Trace Photo">Photo</button>
         </div>
 
         <!-- Knife Slice action bar shown after a cut -->
-        <div id="slice-bar" class="context-bar slice-bar" role="toolbar" aria-label="Kesim seçenekleri" hidden>
-          <button type="button" class="ctx-btn danger" id="btn-slice-drop-a">Üstü/Sağı At</button>
-          <button type="button" class="ctx-btn danger" id="btn-slice-drop-b">Altı/Solu At</button>
-          <button type="button" class="ctx-btn primary-action" id="btn-slice-keep-both">İkisini de Tut</button>
-          <button type="button" class="ctx-btn" id="btn-slice-cancel">İptal</button>
+        <div id="slice-bar" class="context-bar slice-bar" role="toolbar" aria-label="Slice options" hidden>
+          <button type="button" class="ctx-btn danger" id="btn-slice-drop-a">Drop Side A</button>
+          <button type="button" class="ctx-btn danger" id="btn-slice-drop-b">Drop Side B</button>
+          <button type="button" class="ctx-btn primary-action" id="btn-slice-keep-both">Keep Both</button>
+          <button type="button" class="ctx-btn" id="btn-slice-cancel">Cancel</button>
         </div>
 
         <!-- Reference image trace bar shown only while a photo is loaded -->
-        <div id="ref-image-bar" class="ref-image-bar" role="toolbar" aria-label="Referans fotoğraf" hidden>
-          <label class="ref-opacity-label">Şeffaflık <input type="range" id="ref-opacity-slider" min="15" max="90" value="45" /></label>
-          <button type="button" class="xs-btn primary-action" id="btn-ref-calibrate">Ölçekle (2 Nokta)</button>
-          <button type="button" class="xs-btn" id="btn-ref-toggle-vis">Gizle</button>
-          <button type="button" class="xs-btn danger" id="btn-ref-remove">Kaldır</button>
+        <div id="ref-image-bar" class="ref-image-bar" role="toolbar" aria-label="Trace photo controls" hidden>
+          <label class="ref-opacity-label">Opacity <input type="range" id="ref-opacity-slider" min="15" max="90" value="45" /></label>
+          <button type="button" class="xs-btn primary-action" id="btn-ref-calibrate">Calibrate (2 pts)</button>
+          <button type="button" class="xs-btn" id="btn-ref-toggle-vis">Hide</button>
+          <button type="button" class="xs-btn danger" id="btn-ref-remove">Remove</button>
           <div id="ref-cal-popover" class="ref-cal-popover" hidden>
-            <input type="number" id="ref-cal-mm" value="50" min="0.5" max="2000" step="0.5" data-numpad="true" data-label="Gerçek Mesafe (mm)" aria-label="Gerçek Mesafe (mm)" />
-            <button type="button" class="xs-btn primary-action" id="btn-ref-cal-apply">Uygula</button>
+            <input type="number" id="ref-cal-mm" value="50" min="0.5" max="2000" step="0.5" data-numpad="true" data-label="Real Distance (mm)" aria-label="Real Distance (mm)" />
+            <button type="button" class="xs-btn primary-action" id="btn-ref-cal-apply">Apply</button>
             <button type="button" class="xs-btn" id="btn-ref-cal-cancel">✕</button>
           </div>
         </div>
@@ -330,19 +347,24 @@
                 <span class="metric-label">Bounding Box</span>
                 <span id="metric-bbox" class="metric-value">—</span>
               </div>
-              <div class="metric-card">
-                <span class="metric-label">Triangles</span>
-                <span id="metric-tris" class="metric-value">0</span>
-              </div>
-              <div class="metric-card">
-                <span class="metric-label">Volume</span>
-                <span id="metric-volume" class="metric-value">0.00 cm³</span>
-              </div>
-              <div class="metric-card">
-                <span class="metric-label">Est. PLA (1.24)</span>
-                <span id="metric-weight" class="metric-value">0.0 g</span>
-              </div>
             </div>
+            <details class="advanced-details">
+              <summary>Advanced Metrics</summary>
+              <div class="metrics-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Triangles</span>
+                  <span id="metric-tris" class="metric-value">0</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Volume</span>
+                  <span id="metric-volume" class="metric-value">0.00 cm³</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Est. PLA (1.24)</span>
+                  <span id="metric-weight" class="metric-value">0.0 g</span>
+                </div>
+              </div>
+            </details>
           </section>
         </aside>
 
@@ -382,8 +404,8 @@
         </div>
 
         <div id="recovery-banner" class="recovery-banner" role="status" hidden>
-          <span>Son oturum kurtarıldı</span>
-          <button type="button" class="xs-btn" id="btn-recovery-new">Yeni Sahne</button>
+          <span>Previous session restored</span>
+          <button type="button" class="xs-btn" id="btn-recovery-new">New Scene</button>
         </div>
 
         <div id="floating-numpad" class="floating-numpad" role="dialog" aria-label="Numeric keypad" hidden>
@@ -419,10 +441,10 @@
         </div>
 
         <div id="grazing-banner" class="import-unit-banner" hidden>
-          <span>Dar bakış açısı — çizim hassasiyeti için:</span>
+          <span>Viewing plane too flat — switch to Auto or Look Straight <span class="kbd-hint">(V)</span></span>
           <div class="unit-btn-row">
             <button type="button" class="xs-btn" id="btn-grazing-auto">Auto</button>
-            <button type="button" class="xs-btn" id="btn-grazing-look">Dik Bak (V)</button>
+            <button type="button" class="xs-btn" id="btn-grazing-look">Look Straight <span class="kbd-hint">(V)</span></button>
           </div>
         </div>
 
@@ -430,13 +452,22 @@
       </main>
     </div>
 
-    <div id="fatal-recovery-overlay" role="alertdialog" aria-modal="true" aria-labelledby="fatal-title" hidden>
+    <div id="export-warn-overlay" class="modal-overlay" role="alertdialog" aria-modal="true" aria-labelledby="export-warn-title" hidden>
       <div class="recovery-card">
-        <h1 id="fatal-title">Görüntüleme Hatası Algılandı</h1>
-        <p id="fatal-desc">Uygulama beklenmeyen bir hata veya WebGL bağlam kaybı nedeniyle durdu. Oturumu sıfırlayıp temiz başlatabilirsiniz.</p>
+        <h1 id="export-warn-title">Print Check Warning</h1>
+        <p id="export-warn-msg">Open edges detected — your slicer may require auto-repair.</p>
+        <button type="button" id="btn-export-anyway">Export Anyway</button>
+        <button type="button" id="btn-export-cancel" class="secondary-reset">Cancel</button>
+      </div>
+    </div>
+
+    <div id="fatal-recovery-overlay" class="modal-overlay" role="alertdialog" aria-modal="true" aria-labelledby="fatal-title" hidden>
+      <div class="recovery-card">
+        <h1 id="fatal-title">WebGL Context Lost</h1>
+        <p id="fatal-desc">An unexpected error or WebGL context loss interrupted rendering. Your latest drawing is saved locally.</p>
         <pre id="fatal-detail"></pre>
-        <button type="button" id="btn-fatal-keep-reload">Çizimi Koruyarak Yenile</button>
-        <button type="button" id="btn-fatal-reset" class="secondary-reset">Oturumu Sıfırla ve Yeniden Başlat</button>
+        <button type="button" id="btn-fatal-keep-reload">Reload (Keep Drawing)</button>
+        <button type="button" id="btn-fatal-reset" class="secondary-reset">Reset Session &amp; Reload</button>
       </div>
     </div>
 

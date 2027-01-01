@@ -191,16 +191,16 @@ export class PushPullGizmo {
     this.badgeEl.classList.remove('editing');
     if (this.mode === 'autoSolid') {
       const h = this.dragging ? this.currentValue : (this.solid.meta.height ?? 6);
-      this.badgeEl.textContent = h < 0 ? `Kes: ${h.toFixed(1)} mm` : `${h.toFixed(1)} mm`;
+      this.badgeEl.textContent = h < 0 ? `Cut: ${h.toFixed(1)} mm` : `${h.toFixed(1)} mm`;
       this.badgeEl.classList.toggle('is-cut', h < 0);
-      this.badgeEl.title = 'Kalınlığı girmek için tıklayın';
+      this.badgeEl.title = 'Click to set thickness (mm)';
       this.badgeEl.hidden = false;
     } else if (this.mode === 'ribbon') {
       const w = this.solid.meta.width ?? 4;
       const t = this.dragging ? this.currentValue : (this.solid.meta.thickness ?? 4);
       this.badgeEl.textContent = `${w.toFixed(1)} × ${t.toFixed(1)} mm`;
       this.badgeEl.classList.remove('is-cut');
-      this.badgeEl.title = 'Genişlik × Kalınlık düzenlemek için tıklayın';
+      this.badgeEl.title = 'Click to edit width × thickness';
       this.badgeEl.hidden = false;
     } else {
       this.badgeEl.hidden = true;
@@ -229,13 +229,13 @@ export class PushPullGizmo {
       input1.id = 'pushpull-thickness-input';
       input1.min = '-200';
       input1.dataset.allowNegative = 'true';
-      input1.dataset.label = 'Kalınlık (mm)';
+      input1.dataset.label = 'Thickness (mm)';
       input1.value = String(solid.meta.height ?? 6);
       form.appendChild(input1);
     } else {
       input1.id = 'ribbon-width-input';
       input1.min = '0.6';
-      input1.dataset.label = 'Genişlik (mm)';
+      input1.dataset.label = 'Width (mm)';
       input1.value = String(solid.meta.width ?? 4);
       const sep = document.createElement('span');
       sep.textContent = '×';
@@ -246,7 +246,7 @@ export class PushPullGizmo {
       input2.min = '0.6';
       input2.max = '200';
       input2.dataset.numpad = 'true';
-      input2.dataset.label = 'Kalınlık (mm)';
+      input2.dataset.label = 'Thickness (mm)';
       input2.value = String(solid.meta.thickness ?? 4);
       form.append(input1, sep, input2);
     }
@@ -254,7 +254,7 @@ export class PushPullGizmo {
     const okBtn = document.createElement('button');
     okBtn.type = 'submit';
     okBtn.textContent = '✓';
-    okBtn.ariaLabel = 'Uygula';
+    okBtn.ariaLabel = 'Apply';
     form.appendChild(okBtn);
 
     const cancel = () => {

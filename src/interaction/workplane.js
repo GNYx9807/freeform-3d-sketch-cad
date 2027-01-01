@@ -28,9 +28,9 @@ export function computeAlignedPlaneOffset(worldPoint, planeNormal) {
 }
 
 export const PLANE_DISPLAY_NAMES = {
-  XZ: 'Zemin XZ',
-  XY: 'Ön XY',
-  YZ: 'Yan YZ',
+  XZ: 'Floor XZ',
+  XY: 'Front XY',
+  YZ: 'Side YZ',
 };
 
 /**

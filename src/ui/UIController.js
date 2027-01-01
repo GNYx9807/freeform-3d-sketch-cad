@@ -133,10 +133,11 @@ export class UIController {
       this.app.toggleMirrorAxis('x');
     });
 
-    // Pen draw modes (Katı / Şerit / Tel)
+    // Pen draw modes (Solid / Ribbon / Wire)
     document.querySelectorAll('[data-pen-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.app.setPenMode(btn.dataset.penMode);
+        this.closeMenus?.();
       });
     });
 
@@ -235,7 +236,7 @@ export class UIController {
     });
     document.getElementById('btn-ref-toggle-vis')?.addEventListener('click', (e) => {
       const vis = this.app.toggleReferenceImageVisible();
-      e.currentTarget.textContent = vis ? 'Gizle' : 'Göster';
+      e.currentTarget.textContent = vis ? 'Hide' : 'Show';
     });
     document.getElementById('btn-ref-remove')?.addEventListener('click', () => {
       this.app.removeReferenceImage();
@@ -819,7 +820,7 @@ export class UIController {
     // Instant 3D parametric controls (Auto-Solid / Ribbon)
     if (solid.meta?.sourceType === 'autoSolid') {
       this.inspectorContent.appendChild(
-        this.makeNumberRow('Kalınlık (mm)', Number((solid.meta.height ?? 6).toFixed(1)), -200, 200, 0.5, (v) => {
+        this.makeNumberRow('Thickness (mm)', Number((solid.meta.height ?? 6).toFixed(1)), -200, 200, 0.5, (v) => {
           this.app.updateAutoSolidHeight(solid, v);
         })
       );
@@ -828,13 +829,13 @@ export class UIController {
       let curT = solid.meta.thickness ?? 4;
       let curP = solid.meta.profile || 'rectangular';
       this.inspectorContent.appendChild(
-        this.makeNumberRow('Genişlik (mm)', Number(curW.toFixed(1)), 0.6, 120, 0.5, (v) => {
+        this.makeNumberRow('Width (mm)', Number(curW.toFixed(1)), 0.6, 120, 0.5, (v) => {
           curW = v;
           this.app.updateRibbonDimensions(solid, curW, curT, curP);
         })
       );
       this.inspectorContent.appendChild(
-        this.makeNumberRow('Kalınlık (mm)', Number(curT.toFixed(1)), 0.6, 120, 0.5, (v) => {
+        this.makeNumberRow('Thickness (mm)', Number(curT.toFixed(1)), 0.6, 120, 0.5, (v) => {
           curT = v;
           this.app.updateRibbonDimensions(solid, curW, curT, curP);
         })
@@ -842,9 +843,9 @@ export class UIController {
       const profRow = document.createElement('div');
       profRow.className = 'field-row';
       const profLbl = document.createElement('label');
-      profLbl.textContent = 'Profil';
+      profLbl.textContent = 'Profile';
       const profSel = document.createElement('select');
-      profSel.innerHTML = `<option value="rectangular">Dikdörtgen</option><option value="circular">Yuvarlak</option>`;
+      profSel.innerHTML = `<option value="rectangular">Rectangular</option><option value="circular">Circular</option>`;
       profSel.value = curP;
       profSel.addEventListener('change', (e) => {
         curP = e.target.value;
@@ -975,10 +976,12 @@ export class UIController {
     solidActions2.append(flatBtn, boltBtn);
     this.inspectorContent.appendChild(solidActions2);
 
-    // Pattern / Array controls
-    const hrArr = document.createElement('hr');
-    hrArr.className = 'inspector-divider';
-    this.inspectorContent.appendChild(hrArr);
+    // Pattern / Array controls tucked inside collapsible Advanced section
+    const arrDetails = document.createElement('details');
+    arrDetails.className = 'advanced-details';
+    const arrSummary = document.createElement('summary');
+    arrSummary.textContent = 'Advanced: Array / Pattern';
+    arrDetails.appendChild(arrSummary);
 
     const arrBox = document.createElement('div');
     arrBox.className = 'array-box';
@@ -1063,7 +1066,8 @@ export class UIController {
     });
 
     arrBox.append(arrHeader, axisRow, countRow, spaceRow, radRow, angRow, mergeLbl, applyArrBtn);
-    this.inspectorContent.appendChild(arrBox);
+    arrDetails.appendChild(arrBox);
+    this.inspectorContent.appendChild(arrDetails);
 
     const hint = document.createElement('p');
     hint.className = 'empty-note';

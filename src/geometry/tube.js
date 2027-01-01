@@ -164,6 +164,48 @@ export function createTubeGeometry(points3D, options = {}) {
   return geo;
 }
 
+function sanitizeHairpinPath(path, closed, minTurnRadius = 1.5) {
+  const n = path.length;
+  if (n < 3) return path;
+
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (!closed && (i === 0 || i === n - 1)) {
+      out.push(path[i]);
+      continue;
+    }
+    const prev = path[(i - 1 + n) % n];
+    const curr = path[i];
+    const next = path[(i + 1) % n];
+    const vPrev = new THREE.Vector3().subVectors(curr, prev);
+    const vNext = new THREE.Vector3().subVectors(next, curr);
+    const lenPrev = vPrev.length();
+    const lenNext = vNext.length();
+    if (lenPrev < 1e-4 || lenNext < 1e-4) {
+      out.push(curr);
+      continue;
+    }
+    const dPrev = vPrev.clone().divideScalar(lenPrev);
+    const dNext = vNext.clone().divideScalar(lenNext);
+    const dot = dPrev.dot(dNext);
+
+    // Sharp hairpin reversal (> ~145° turn): bevel corner into two smooth points to prevent ribbon fold/explosion
+    if (dot < -0.82) {
+      const rPrev = Math.min(minTurnRadius, lenPrev * 0.35);
+      const rNext = Math.min(minTurnRadius, lenNext * 0.35);
+      out.push(curr.clone().addScaledVector(dPrev, -rPrev));
+      // Slight lateral offset perpendicular to reversal direction avoids collinear degeneracy
+      const side = new THREE.Vector3(-dPrev.z, 0, dPrev.x);
+      if (side.lengthSq() < 1e-4) side.set(0, 1, 0);
+      side.normalize();
+      out.push(curr.clone().addScaledVector(dNext, rNext).addScaledVector(side, Math.min(0.25, rNext * 0.25)));
+    } else {
+      out.push(curr);
+    }
+  }
+  return out;
+}
+
 /**
  * Builds a watertight 3D ribbon / frame strip along points3D with independent width & thickness.
  * Open curves receive manifold end caps; closed curves stitch seamlessly into a closed loop.
@@ -177,11 +219,12 @@ export function createRibbonGeometry(points3D, options = {}) {
   const closed = Boolean(options.closed);
   const radialSegments = profile === 'circular' ? Math.max(8, Math.round(options.radialSegments ?? 20)) : 4;
 
-  const path = cleanPath3D(points3D, closed);
+  const rawPath = cleanPath3D(points3D, closed);
   const minPts = closed ? 3 : 2;
-  if (path.length < minPts) {
+  if (rawPath.length < minPts) {
     throw new Error(`Ribbon requires at least ${minPts} distinct points.`);
   }
+  const path = sanitizeHairpinPath(rawPath, closed, Math.max(width, thickness) * 0.45);
 
   let normals;
   let binormals;

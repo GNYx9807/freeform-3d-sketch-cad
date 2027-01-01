@@ -38,15 +38,18 @@ All generated solids maintain millimeter scale and outward-facing watertight top
 - **STL / OBJ Import & Remix:** Drag & drop or click **`Import`** to load `.stl` / `.obj` meshes, auto-welded, outward-normal checked, dropped to `Y = 0`, with unit scale warnings (`×10`, `×25.4`, `×0.1`) for instant CSG remixing.
 - **Shading & Print Analysis:** `CAD Shaded`, `Matte Clay`, `Wireframe`, and **`Overhang Check`** (>45° downward surfaces highlighted in red), plus real-time bounding box, triangle count, volume (`cm³`), PLA weight (`1.24 g/cm³`), and Watertight status.
 - **Export & Save:** Binary **`.STL`**, multi-part **`.3MF`** (zero-dependency ZIP/XML, Z-up, Bambu Studio / PrusaSlicer compatible), **`.GLB`**, and **`.json`** project save/load with 30-step Undo/Redo.
-- **IndexedDB Autosave & Session Recovery:** Silently saves your workspace (`~800 ms` debounce + immediate flush on tab hide / `pagehide`), automatically restores the last session on reload (`"Son oturum kurtarıldı"` banner with one-click reset), and provides **`File ▾ → New Scene`**.
+- **IndexedDB Autosave & Session Recovery:** Silently saves your workspace (`~800 ms` debounce + immediate flush on tab hide / `pagehide` + `navigator.storage.persist()`), automatically restores the last session on reload (`"Previous session restored"` banner with one-click reset), and supports portable **`Save / Open Project (.f3d.json)`**.
 - **Tablet Floating Numpad:** Compact glassmorphism numeric keypad (`inputmode="none"`) for all mm inputs on touch/pen devices so the OS keyboard never covers the 3D viewport.
-- **v2.4 Instant 3D Sketching, Multi-Angle Slice & Reference Photo Trace:**
-  - **Pen Modes (`Katı | Şerit | Tel`):** Default **`Katı`** mode turns closed organic strokes immediately into watertight 3D solids (`6 mm`); **`Şerit`** sweeps open or closed paths into watertight 3D strips/frames (`4 × 4 mm`); **`Tel`** preserves classic wire sketches.
+- **v2.4.1 Universal English UI, Watertight Guard & Progressive Disclosure:**
+  - **100% Universal English UI:** Clean, consistent plain-English labels across every toolbar, modal, tooltip, badge, and error message (keyboard shortcut hints automatically hide on touch devices).
+  - **Progressive Disclosure:** Core `Draw` (`Solid` / `Ribbon`), `Select`, `Slice`, `Mirror X`, `Photo`, `Undo/Redo`, `Export (.3MF / .STL)`, and `Save / Open Project` stay front-and-center; engineering tools (`Wire Mode`, `Array / Pattern`, `GLB Export`, `Bolts`, `AI Cleanup`, detailed topology metrics) tuck neatly inside collapsible **`Advanced`** sections.
+  - **Print-Readiness & Self-Intersection Guards:** Automatically reverts any Boolean/Slice operation that produces open or non-manifold edges, blocks figure-8 self-intersecting outlines before extrusion, bevels sharp hairpin ribbon turns, and runs an export print-readiness gate before `.3MF` / `.STL` download.
+  - **Pen Modes (`Solid | Ribbon | Wire`):** Default **`Solid`** mode turns closed organic strokes immediately into watertight 3D solids (`6 mm`); **`Ribbon`** sweeps open or closed paths into watertight 3D strips/frames (`4 × 4 mm`); **`Wire`** (inside `Advanced`) preserves classic wire sketches.
   - **Magnetic Surface & Edge Anchor:** Starting near any solid face, triangle edge, curve segment, or endpoint snaps the stroke and aligns Auto-Plane depth to that exact 3D point.
   - **Direct Push/Pull Gizmo + Numpad Badge:** Drag the 3D arrow to adjust thickness (push negative to CSG subtract), or tap the floating mm badge to type exact dimensions with `#floating-numpad`.
-  - **Live `Ayna` (Mirror X) Toggle:** One-tap symmetry preview and mirrored solid generation directly from the top bar.
-  - **Multi-Angle Knife Slice (`Kes`, `K`):** Draw a straight or curved cut line from any camera view to split a solid into two watertight halves with drop-side preview (`Üstü/Sağı At`, `Altı/Solu At`, `İkisini de Tut`).
-  - **Reference Image Trace (`Fotoğraf Ekle`):** Place a translucent photo (downscaled to `<= 1600 px` for tablet VRAM safety) on the active workplane and calibrate it 1:1 in millimeters using 2-point scaling + `#floating-numpad`.
+  - **Live `Mirror X` Toggle:** One-tap symmetry preview and mirrored solid generation directly from the top bar.
+  - **Multi-Angle Knife Slice (`Slice`):** Draw a straight or curved cut line from any camera view to split a solid into two watertight halves with drop-side preview (`Drop Side A`, `Drop Side B`, `Keep Both`, `Cancel`).
+  - **Trace Photo (`Trace Photo`):** Place a translucent photo (downscaled to `<= 1600 px` for tablet VRAM safety) on the active workplane and calibrate it 1:1 in millimeters using 2-point scaling + `#floating-numpad`.
 
 ### Starter Templates
 - **Blank Canvas**
