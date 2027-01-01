@@ -40,6 +40,11 @@ All generated solids maintain millimeter scale and outward-facing watertight top
 - **Export & Save:** Binary **`.STL`**, multi-part **`.3MF`** (zero-dependency ZIP/XML, Z-up, Bambu Studio / PrusaSlicer compatible), **`.GLB`**, and **`.json`** project save/load with 30-step Undo/Redo.
 - **IndexedDB Autosave & Session Recovery:** Silently saves your workspace (`~800 ms` debounce + immediate flush on tab hide / `pagehide` + `navigator.storage.persist()`), automatically restores the last session on reload (`"Previous session restored"` banner with one-click reset), and supports portable **`Save / Open Project (.f3d.json)`**.
 - **Tablet Floating Numpad:** Compact glassmorphism numeric keypad (`inputmode="none"`) for all mm inputs on touch/pen devices so the OS keyboard never covers the 3D viewport.
+- **v2.5.6 Mid-Stroke Snap Suppression, Strict Stylus Palm Lock, Digitizer Spike Guard & Angle Hysteresis:**
+  - **Mid-Stroke Snap Suppression:** `Freehand` strokes snap cleanly on `pointerdown` and `pointerup` without magnetic side-pulling during `pointermove` (`Rect / Circle / Line` keep full snap active).
+  - **Strict `pointerId` & Stylus Palm Isolation:** Locks `activeDrawPointerId` and ignores stray touch/palm or mismatched pointer events throughout the stroke.
+  - **1-Frame Digitizer Spike Guard:** Drops single-frame `> 45 px / < 30 ms` stylus sensor glitches before One-Euro stabilization while tracking genuine fast motion smoothly.
+  - **Angle-Lock Hysteresis:** `Line` and Hold-to-Snap lines lock onto `0° / 45° / 90°` at `±6°` and stay locked until `±9°` to eliminate boundary jitter.
 - **v2.5.5 Camera-Nearest Snap Priority, Smart Side-View Depth Alignment & Safe WebGL Reload:**
   - **Camera-Nearest Snap Priority:** Side views (`RIGHT` / `LEFT`) always prioritize front-facing edges/corners over overlapping back-side geometry and reject occluded targets behind hit surfaces.
   - **Smart Side-View Depth Alignment:** Snapping to an edge `> 5 mm` away from a flat ViewCube plane shifts only the plane depth offset to match that edge (e.g. attaching glasses temples cleanly at `x = ±55 mm`), while preserving Same-Plane Depth Lock for same-plane bridges (`<= 5 mm`).

@@ -79,16 +79,102 @@ export class OneEuroFilter2D {
 }
 
 /**
- * Pure helper: stabilizes a sequence of 2D stroke points using One-Euro filtering
- * while preserving the exact first and last points.
+ * 1-frame digitizer spike / outlier guard placed immediately before the One-Euro filter.
+ * If a single sample jumps > maxJumpPx in < maxDtMs, it is held for 1 frame:
+ * - If the next sample returns near the previous path, the single-frame spike is dropped as noise.
+ * - If the next sample stays near the new position (genuine fast motion), both samples are accepted smoothly.
+ */
+export class DigitizerSpikeGuard {
+  constructor(options = {}) {
+    this.maxJumpPx = options.maxJumpPx ?? 45;
+    this.maxDtMs = options.maxDtMs ?? 30;
+    this.lastScreen = null;
+    this.lastTime = 0;
+    this.pending = null;
+  }
+
+  reset(pt, screenPt = pt, timestampMs = 0) {
+    this.lastScreen = { x: screenPt.x, y: screenPt.y };
+    this.lastTime = timestampMs;
+    this.pending = null;
+    return { x: pt.x, y: pt.y };
+  }
+
+  process(pt, screenPt = pt, timestampMs = 0) {
+    if (!this.lastScreen) {
+      return [this.reset(pt, screenPt, timestampMs)];
+    }
+
+    if (this.pending) {
+      const distToPrev = Math.hypot(screenPt.x - this.lastScreen.x, screenPt.y - this.lastScreen.y);
+      const distToPending = Math.hypot(screenPt.x - this.pending.screenPt.x, screenPt.y - this.pending.screenPt.y);
+      const pend = this.pending;
+      this.pending = null;
+
+      // Next sample returned to the original trajectory -> discard the 1-frame spike!
+      if (distToPrev <= this.maxJumpPx || distToPrev < distToPending * 0.75) {
+        this.lastScreen = { x: screenPt.x, y: screenPt.y };
+        this.lastTime = timestampMs;
+        return [{ x: pt.x, y: pt.y, timestampMs }];
+      }
+
+      // Next sample confirms genuine fast motion -> accept pending and current smoothly
+      this.lastScreen = { x: screenPt.x, y: screenPt.y };
+      this.lastTime = timestampMs;
+      return [
+        { x: pend.pt.x, y: pend.pt.y, timestampMs: pend.timestampMs },
+        { x: pt.x, y: pt.y, timestampMs },
+      ];
+    }
+
+    const dt = Math.max(0, timestampMs - this.lastTime);
+    const jumpPx = Math.hypot(screenPt.x - this.lastScreen.x, screenPt.y - this.lastScreen.y);
+    if (jumpPx > this.maxJumpPx && dt < this.maxDtMs) {
+      this.pending = {
+        pt: { x: pt.x, y: pt.y },
+        screenPt: { x: screenPt.x, y: screenPt.y },
+        timestampMs,
+      };
+      return [];
+    }
+
+    this.lastScreen = { x: screenPt.x, y: screenPt.y };
+    this.lastTime = timestampMs;
+    return [{ x: pt.x, y: pt.y, timestampMs }];
+  }
+
+  flush() {
+    this.pending = null;
+  }
+}
+
+/**
+ * Pure helper: stabilizes a sequence of 2D stroke points using an optional 1-frame
+ * DigitizerSpikeGuard followed by One-Euro filtering, preserving exact first and last points.
  */
 export function stabilizeStrokePoints(pts, options = {}) {
   if (!pts || pts.length <= 2) return pts ? pts.map((p) => ({ x: p.x, y: p.y })) : [];
   const stepMs = options.stepMs ?? 16;
+  const useSpikeGuard = options.spikeGuard !== false;
+  const guard = useSpikeGuard
+    ? new DigitizerSpikeGuard({ maxJumpPx: options.maxJumpPx ?? 45, maxDtMs: options.maxDtMs ?? 30 })
+    : null;
   const f = new OneEuroFilter2D(options);
-  const out = [f.reset(pts[0], 0)];
+  const first = pts[0];
+  const out = [f.reset(first, first.t ?? 0)];
+  if (guard) guard.reset(first, first.screen ?? first, first.t ?? 0);
+
   for (let i = 1; i < pts.length - 1; i++) {
-    out.push(f.filter(pts[i], i * stepMs));
+    const p = pts[i];
+    const t = p.t ?? i * stepMs;
+    if (guard) {
+      const accepted = guard.process(p, p.screen ?? p, t);
+      for (const a of accepted) {
+        out.push(f.filter(a, a.timestampMs));
+      }
+    } else {
+      out.push(f.filter(p, t));
+    }
   }
   const last = pts[pts.length - 1];
   out.push({ x: last.x, y: last.y });

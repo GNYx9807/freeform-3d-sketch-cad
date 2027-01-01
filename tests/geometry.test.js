@@ -31,8 +31,9 @@ import { sliceSolidWithCurve } from '../src/modeling/sliceTool.js';
 import { computeCalibrationScaleFactor } from '../src/scene/referenceImage.js';
 import { buildRectPoints2D, buildCirclePoints2D, snapPoint2DToGrid } from '../src/sketch/shapes2d.js';
 import { getViewCubePose } from '../src/ui/ViewCube.js';
-import { stabilizeStrokePoints } from '../src/sketch/stabilizer.js';
+import { stabilizeStrokePoints, DigitizerSpikeGuard } from '../src/sketch/stabilizer.js';
 import { detectQuickShape, snapAngle2D, shouldTriggerLongPress } from '../src/sketch/quickShape.js';
+import { shouldSnapDuringMove, shouldIgnorePointerDuringDraw } from '../src/interaction/inputRouter.js';
 
 const XZ_PLANE = {
   origin: new THREE.Vector3(0, 0, 0),
@@ -1830,4 +1831,79 @@ test('Glasses Temple Attachment E2E: FRONT frame + RIGHT temple (+55) + LEFT tem
     }
     geo.dispose();
   }
+});
+
+test('Digitizer Spike Guard drops 1-frame +120px glitch while tracking genuine fast motion', () => {
+  const guard = new DigitizerSpikeGuard({ maxJumpPx: 45, maxDtMs: 30 });
+  const start = { x: 0, y: 0 };
+  guard.reset(start, start, 0);
+
+  // Smooth straight stroke along X with a single-frame +120 px Y glitch at t=48ms
+  const out = [start];
+  const samples = [
+    { x: 10, y: 0, t: 16 },
+    { x: 20, y: 0, t: 32 },
+    { x: 25, y: 120, t: 48 }, // 1-frame digitizer spike (+120 px in 16 ms)
+    { x: 30, y: 0, t: 64 },   // returns to straight path -> spike must be dropped!
+    { x: 40, y: 0, t: 80 },
+  ];
+  for (const s of samples) {
+    const acc = guard.process({ x: s.x, y: s.y }, { x: s.x, y: s.y }, s.t);
+    for (const a of acc) out.push(a);
+  }
+  const maxY = Math.max(...out.map((p) => Math.abs(p.y)));
+  assert.ok(maxY < 1e-6, `Expected 1-frame +120px spike to be dropped, got maxY=${maxY}`);
+  assert.equal(out.length, 5, 'Should keep all 4 valid points + start without the spike');
+
+  // Genuine fast motion: two consecutive samples at the new fast position must be accepted
+  const fastGuard = new DigitizerSpikeGuard({ maxJumpPx: 45, maxDtMs: 30 });
+  fastGuard.reset({ x: 0, y: 0 }, { x: 0, y: 0 }, 0);
+  const held = fastGuard.process({ x: 80, y: 0 }, { x: 80, y: 0 }, 16);
+  assert.equal(held.length, 0, 'First large jump held for 1 frame');
+  const confirmed = fastGuard.process({ x: 110, y: 0 }, { x: 110, y: 0 }, 32);
+  assert.equal(confirmed.length, 2, 'Consecutive fast motion confirms both samples');
+  assert.equal(confirmed[0].x, 80);
+  assert.equal(confirmed[1].x, 110);
+});
+
+test('Angle-Lock Hysteresis enters at 5°, stays locked at 7.5°, and releases at 10°', () => {
+  const anchor = { x: 0, y: 0 };
+  const atDeg = (d) => ({
+    x: Math.cos((d * Math.PI) / 180) * 50,
+    y: Math.sin((d * Math.PI) / 180) * 50,
+  });
+
+  // Enter lock at 5° (<= 6° entry threshold)
+  const enter = snapAngle2D(anchor, atDeg(5), { stepDeg: 45, enterThresholdDeg: 6, exitThresholdDeg: 9, lockedAxisDeg: null });
+  assert.equal(enter.snapped, true);
+  assert.equal(enter.angleDeg, 0);
+  assert.equal(enter.lockedAxisDeg, 0);
+
+  // Stay locked at 7.5° (between 6° and 9° exit threshold)
+  const hold = snapAngle2D(anchor, atDeg(7.5), { stepDeg: 45, enterThresholdDeg: 6, exitThresholdDeg: 9, lockedAxisDeg: enter.lockedAxisDeg });
+  assert.equal(hold.snapped, true, 'Must stay locked at 7.5° due to hysteresis');
+  assert.equal(hold.angleDeg, 0);
+  assert.ok(Math.abs(hold.point.y) < 1e-6);
+
+  // Release lock at 10° (> 9° exit threshold)
+  const release = snapAngle2D(anchor, atDeg(10), { stepDeg: 45, enterThresholdDeg: 6, exitThresholdDeg: 9, lockedAxisDeg: hold.lockedAxisDeg });
+  assert.equal(release.snapped, false, 'Must release lock at 10°');
+  assert.equal(release.lockedAxisDeg, null);
+});
+
+test('Mid-Stroke Snap Suppression & Strict Stylus Pointer Isolation', () => {
+  // Freehand ('sketch') must NOT pull magnetically during pointermove, whereas Rect/Circle/Line keep snap active
+  assert.equal(shouldSnapDuringMove('sketch', true), false);
+  assert.equal(shouldSnapDuringMove('slice', true), false);
+  assert.equal(shouldSnapDuringMove('rect', true), true);
+  assert.equal(shouldSnapDuringMove('circle', true), true);
+  assert.equal(shouldSnapDuringMove('line', true), true);
+  assert.equal(shouldSnapDuringMove('rect', false), false);
+
+  // Active stylus (pen, pointerId=10) ignores stray palm/touch (pointerId=20) and any other pointerId
+  const activePen = { drawing: true, activeDrawPointerId: 10, activeDrawPointerType: 'pen' };
+  assert.equal(shouldIgnorePointerDuringDraw(activePen, { pointerId: 10, pointerType: 'pen' }), false);
+  assert.equal(shouldIgnorePointerDuringDraw(activePen, { pointerId: 20, pointerType: 'touch' }), true);
+  assert.equal(shouldIgnorePointerDuringDraw(activePen, { pointerId: 99, pointerType: 'pen' }), true);
+  assert.equal(shouldIgnorePointerDuringDraw({ drawing: false, activeDrawPointerId: null, activeDrawPointerType: null }, { pointerId: 20, pointerType: 'touch' }), false);
 });

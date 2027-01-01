@@ -1,8 +1,31 @@
 import * as THREE from 'three';
 import { intersectWorkplaneSafe, projectWorldPointOntoPlane, resolveDepthAlignmentForSnap } from './workplane.js';
 import { buildRectPoints2D, buildCirclePoints2D, snapPoint2DToGrid } from '../sketch/shapes2d.js';
-import { OneEuroFilter2D } from '../sketch/stabilizer.js';
+import { OneEuroFilter2D, DigitizerSpikeGuard } from '../sketch/stabilizer.js';
 import { detectQuickShape, adjustQuickShapeLive, snapAngle2D, shouldTriggerLongPress } from '../sketch/quickShape.js';
+
+/**
+ * Mid-stroke magnetic snap policy:
+ * - Freehand (`sketch`) & Slice suppress magnetic snap during `pointermove` so nearby edges/grid
+ *   never yank the trajectory sideways mid-stroke (snap runs on `pointerdown` and `pointerup`).
+ * - Rect, Circle, and Line keep magnetic/grid snap active throughout.
+ */
+export function shouldSnapDuringMove(strokeMode, snapAllowed) {
+  if (!snapAllowed) return false;
+  return strokeMode === 'rect' || strokeMode === 'circle' || strokeMode === 'line';
+}
+
+/**
+ * Strict pointer isolation while a stroke is active:
+ * - Rejects any event whose `pointerId` does not match `activeDrawPointerId`.
+ * - Rejects stray `touch` (palm/finger) events while `activeDrawPointerType === 'pen'`.
+ */
+export function shouldIgnorePointerDuringDraw({ drawing, activeDrawPointerId, activeDrawPointerType }, event) {
+  if (!drawing) return false;
+  if (activeDrawPointerType === 'pen' && event.pointerType === 'touch') return true;
+  if (activeDrawPointerId !== null && event.pointerId !== activeDrawPointerId) return true;
+  return false;
+}
 
 /**
  * Tablet-first input router separating stylus/drawing from touch/camera orbiting.
@@ -22,8 +45,8 @@ export class InputRouter {
     this.ndc = new THREE.Vector2();
     this.spaceDown = false;
     this.drawing = false;
-    this.drawingPointerType = null;
-    this.activePointerId = null;
+    this.activeDrawPointerType = null;
+    this.activeDrawPointerId = null;
     this.strokePlane = null;
     this.strokeThreePlane = null;
     this.rawPoints2D = [];
@@ -35,12 +58,14 @@ export class InputRouter {
     this.linePolyPts = [];
     this.linePolyPlane = null;
     this.linePolyHostSolidId = null;
+    this.lineAngleLock = { deg: null, isPerp: false };
     this.lastTapTime = 0;
     this.lastTapPos = null;
     this.previewLine = null;
     this.activeTouches = new Set();
 
-    // Live One-Euro Stabilizer, Hold-to-Snap (QuickShape), and Long-Press Menu state
+    // 1-frame Digitizer Spike Guard + Live One-Euro Stabilizer + QuickShape + Long-Press state
+    this.spikeGuard = new DigitizerSpikeGuard({ maxJumpPx: 45, maxDtMs: 30 });
     this.stabilizer = new OneEuroFilter2D({ minCutoff: 1.6, beta: 0.015, dCutoff: 1.0 });
     this.quickShape = null;
     this.holdTimer = null;
@@ -92,6 +117,7 @@ export class InputRouter {
     this.linePolyPts = [];
     this.linePolyPlane = null;
     this.linePolyHostSolidId = null;
+    this.lineAngleLock = { deg: null, isPerp: false };
     this.cb.onStrokeCancel?.();
   }
 
@@ -106,6 +132,7 @@ export class InputRouter {
     this.linePolyPts = [];
     this.linePolyPlane = null;
     this.linePolyHostSolidId = null;
+    this.lineAngleLock = { deg: null, isPerp: false };
     this.cb.onShapeComplete?.('polygon', { points: pts, closed }, plane, { hostSolidId });
   }
 
@@ -150,18 +177,23 @@ export class InputRouter {
   }
 
   onPointerDown(event) {
-    // Palm rejection: while drawing with a stylus, ignore stray touch events
-    if (this.drawing && this.drawingPointerType === 'pen' && event.pointerType === 'touch') {
-      return;
-    }
-
-    if (event.pointerType === 'touch') {
-      this.activeTouches.add(event.pointerId);
-      if (this.activeTouches.size > 1 && this.drawing) {
+    // Strict palm & pointer isolation while an active stroke is in progress:
+    // - If stylus ('pen') is drawing, ignore any touch (palm/finger) or other pointerId completely.
+    // - If finger ('touch') is drawing and a 2nd finger touches down, hand off cleanly to 2-finger zoom/pan.
+    if (this.drawing) {
+      if (this.activeDrawPointerType === 'touch' && event.pointerType === 'touch' && event.pointerId !== this.activeDrawPointerId) {
+        this.activeTouches.add(event.pointerId);
         this.cancelStroke();
         this.controls.enabled = true;
         return;
       }
+      if (shouldIgnorePointerDuringDraw(this, event)) {
+        return;
+      }
+    }
+
+    if (event.pointerType === 'touch') {
+      this.activeTouches.add(event.pointerId);
     }
 
     this.setNDC(event);
@@ -223,8 +255,8 @@ export class InputRouter {
         if (!this.raycaster.ray.intersectPlane(this.strokeThreePlane, hitPt)) return;
 
         this.drawing = true;
-        this.drawingPointerType = event.pointerType;
-        this.activePointerId = event.pointerId;
+        this.activeDrawPointerType = event.pointerType;
+        this.activeDrawPointerId = event.pointerId;
         this.controls.enabled = false;
         this.cb.onStrokeDrawingStateChange?.(true);
         this.cb.onGrazingAngleChange?.(false);
@@ -344,11 +376,19 @@ export class InputRouter {
           const prevDir = this.linePolyPts.length >= 2
             ? { x: last.x - this.linePolyPts[this.linePolyPts.length - 2].x, y: last.y - this.linePolyPts[this.linePolyPts.length - 2].y }
             : null;
-          const angSnap = snapAngle2D(last, next2D, { stepDeg: 45, thresholdDeg: 7, prevDir });
+          const angSnap = snapAngle2D(last, next2D, {
+            stepDeg: 45,
+            enterThresholdDeg: 6,
+            exitThresholdDeg: 9,
+            lockedAxisDeg: this.lineAngleLock.deg,
+            lockedIsPerp: this.lineAngleLock.isPerp,
+            prevDir,
+          });
           if (angSnap.snapped) next2D = angSnap.point;
         }
         if (Math.hypot(next2D.x - last.x, next2D.y - last.y) >= 1) {
           this.linePolyPts.push(next2D);
+          this.lineAngleLock = { deg: null, isPerp: false };
           this.cb.onStrokeUpdate?.(this.linePolyPts, this.linePolyPlane, event.clientX, event.clientY);
         }
         return;
@@ -357,10 +397,12 @@ export class InputRouter {
       // Rect / Circle drag tools or Freehand stroke
       this.strokeMode = drawShape === 'rect' || drawShape === 'circle' ? drawShape : 'sketch';
       this.shapeAnchor2D = start2D;
-      this.stabilizer.reset(start2D, event.timeStamp || performance.now());
+      const nowMs = event.timeStamp || performance.now();
+      this.spikeGuard.reset(start2D, { x: event.clientX, y: event.clientY }, nowMs);
+      this.stabilizer.reset(start2D, nowMs);
       this.drawing = true;
-      this.drawingPointerType = event.pointerType;
-      this.activePointerId = event.pointerId;
+      this.activeDrawPointerType = event.pointerType;
+      this.activeDrawPointerId = event.pointerId;
       this.controls.enabled = false;
       this.cb.onStrokeDrawingStateChange?.(true);
       this.cb.onGrazingAngleChange?.(false);
@@ -377,6 +419,11 @@ export class InputRouter {
   }
 
   onPointerMove(event) {
+    // Strict pointer isolation BEFORE mutating NDC, lastClientPos, or strokePathPx
+    if (shouldIgnorePointerDuringDraw(this, event)) {
+      return;
+    }
+
     this.setNDC(event);
 
     if (this.cb.onHandlePointerMove && this.cb.onHandlePointerMove(this.ndc, event)) {
@@ -396,7 +443,7 @@ export class InputRouter {
     }
 
     if (!this.drawing) {
-      // Live rubber-band preview while placing Line / Polygon vertices (with 0°/45°/90° + Perp Angle Lock)
+      // Live rubber-band preview while placing Line / Polygon vertices (with 0°/45°/90° ±6°/±9° hysteresis)
       if (this.linePolyPts.length > 0 && this.linePolyPlane) {
         this.raycaster.setFromCamera(this.ndc, this.camera);
         const safeHit = intersectWorkplaneSafe(this.raycaster.ray, this.linePolyPlane, { maxDistMm: 500 });
@@ -409,7 +456,15 @@ export class InputRouter {
             : null;
           let label;
           if (state.snapEnabled) {
-            const ang = snapAngle2D(prev, cur2D, { stepDeg: 45, thresholdDeg: 7, prevDir });
+            const ang = snapAngle2D(prev, cur2D, {
+              stepDeg: 45,
+              enterThresholdDeg: 6,
+              exitThresholdDeg: 9,
+              lockedAxisDeg: this.lineAngleLock.deg,
+              lockedIsPerp: this.lineAngleLock.isPerp,
+              prevDir,
+            });
+            this.lineAngleLock = { deg: ang.lockedAxisDeg, isPerp: ang.isPerp };
             if (ang.snapped) {
               cur2D = ang.point;
               const segLen = Math.hypot(cur2D.x - prev.x, cur2D.y - prev.y);
@@ -421,6 +476,7 @@ export class InputRouter {
               this.cb.onAxisGuideChange?.(null, null, null);
             }
           } else {
+            this.lineAngleLock = { deg: null, isPerp: false };
             const segLen = Math.hypot(cur2D.x - prev.x, cur2D.y - prev.y);
             label = `L: ${segLen.toFixed(1)} mm`;
             this.cb.onAxisGuideChange?.(null, null, null);
@@ -463,9 +519,10 @@ export class InputRouter {
       return;
     }
 
-    if (event.pointerId !== this.activePointerId) return;
-
-    const snapHit = snapAllowed
+    // Mid-stroke snap suppression: only Rect/Circle pull magnetically during pointermove;
+    // Freehand stays completely smooth and snaps cleanly on pointerdown and pointerup.
+    const allowMoveSnap = shouldSnapDuringMove(this.strokeMode, snapAllowed);
+    const snapHit = allowMoveSnap
       ? this.cb.findMagneticAnchor?.(event.clientX, event.clientY, event.pointerType, this.raycaster)
       : null;
 
@@ -506,15 +563,29 @@ export class InputRouter {
       return;
     }
 
-    // Apply low-latency One-Euro Stabilizer on Freehand intermediate points (keep snap endpoints exact)
-    const filteredPt = this.strokeMode === 'sketch' && !snapHit
-      ? this.stabilizer.filter(p2, event.timeStamp || performance.now())
-      : p2;
-
-    const last = this.rawPoints2D[this.rawPoints2D.length - 1];
-    if (!last || Math.hypot(filteredPt.x - last.x, filteredPt.y - last.y) >= 0.6) {
-      this.rawPoints2D.push(filteredPt);
-      this.cb.onStrokeUpdate?.(this.rawPoints2D, this.strokePlane, event.clientX, event.clientY);
+    // 1-frame Digitizer Spike Guard + low-latency One-Euro Stabilizer on Freehand strokes
+    const nowMs = event.timeStamp || performance.now();
+    if (this.strokeMode === 'sketch') {
+      const accepted = this.spikeGuard.process(p2, { x: event.clientX, y: event.clientY }, nowMs);
+      if (accepted.length === 0) return; // held pending next sample to reject 1-frame glitch
+      let pushed = false;
+      for (const sample of accepted) {
+        const filteredPt = this.stabilizer.filter(sample, sample.timestampMs);
+        const last = this.rawPoints2D[this.rawPoints2D.length - 1];
+        if (!last || Math.hypot(filteredPt.x - last.x, filteredPt.y - last.y) >= 0.6) {
+          this.rawPoints2D.push(filteredPt);
+          pushed = true;
+        }
+      }
+      if (pushed) {
+        this.cb.onStrokeUpdate?.(this.rawPoints2D, this.strokePlane, event.clientX, event.clientY);
+      }
+    } else {
+      const last = this.rawPoints2D[this.rawPoints2D.length - 1];
+      if (!last || Math.hypot(p2.x - last.x, p2.y - last.y) >= 0.6) {
+        this.rawPoints2D.push(p2);
+        this.cb.onStrokeUpdate?.(this.rawPoints2D, this.strokePlane, event.clientX, event.clientY);
+      }
     }
 
     // Arm Forgiving Hold-to-Snap (~380 ms): only reset timer when pointer moves > 10 px (pen/touch) or > 6 px (mouse)
@@ -545,10 +616,16 @@ export class InputRouter {
   }
 
   onPointerUp(event) {
-    this.clearTimers();
     if (event.pointerType === 'touch') {
       this.activeTouches.delete(event.pointerId);
     }
+
+    // Strict pointer isolation: lifting a stray palm/finger while stylus is drawing must NOT affect active stroke or timers!
+    if (shouldIgnorePointerDuringDraw(this, event)) {
+      return;
+    }
+
+    this.clearTimers();
 
     if (this.longPressTriggered) {
       this.longPressTriggered = false;
@@ -561,10 +638,32 @@ export class InputRouter {
       return;
     }
 
-    if (this.drawing && event.pointerId === this.activePointerId) {
+    if (this.drawing && event.pointerId === this.activeDrawPointerId) {
       const pts = this.rawPoints2D;
       const plane = this.strokePlane;
       const qs = this.quickShape;
+      const state = this.cb.getState();
+
+      // End-of-stroke clean snap for Freehand (`sketch`) so closing/joining stays exact without mid-stroke pull
+      this.spikeGuard.flush();
+      if (this.strokeMode === 'sketch' && !qs?.snapped && state.snapEnabled && pts.length >= 2) {
+        this.setNDC(event);
+        this.raycaster.setFromCamera(this.ndc, this.camera);
+        const endAnchor = this.cb.findMagneticAnchor?.(event.clientX, event.clientY, event.pointerType, this.raycaster);
+        if (endAnchor) {
+          const snappedWorld = projectWorldPointOntoPlane(endAnchor.point, plane);
+          this.endSnapPoint = snappedWorld.clone();
+          this.endSnappedToSolid = Boolean(endAnchor.solidId);
+          const end2D = this.workplane.projectPointTo2D(snappedWorld, plane);
+          const last = pts[pts.length - 1];
+          if (Math.hypot(end2D.x - last.x, end2D.y - last.y) >= 0.25) {
+            pts.push(end2D);
+          } else {
+            pts[pts.length - 1] = end2D;
+          }
+        }
+      }
+
       const snapInfo = {
         startSnapPoint: this.startSnapPoint,
         endSnapPoint: this.endSnapPoint,
@@ -573,8 +672,8 @@ export class InputRouter {
         endSnappedToSolid: this.endSnappedToSolid,
       };
       this.drawing = false;
-      this.drawingPointerType = null;
-      this.activePointerId = null;
+      this.activeDrawPointerType = null;
+      this.activeDrawPointerId = null;
       this.startSnapPoint = null;
       this.endSnapPoint = null;
       this.strokeHostSolidId = null;
@@ -627,7 +726,7 @@ export class InputRouter {
     if (event.pointerType === 'touch') {
       this.activeTouches.delete(event.pointerId);
     }
-    if (this.drawing && event.pointerId === this.activePointerId) {
+    if (this.drawing && event.pointerId === this.activeDrawPointerId) {
       this.canvas.releasePointerCapture?.(event.pointerId);
       this.cancelStroke();
       this.controls.enabled = true;
@@ -644,9 +743,10 @@ export class InputRouter {
 
   cancelStroke() {
     this.clearTimers();
+    this.spikeGuard.flush();
     this.drawing = false;
-    this.drawingPointerType = null;
-    this.activePointerId = null;
+    this.activeDrawPointerType = null;
+    this.activeDrawPointerId = null;
     this.startSnapPoint = null;
     this.endSnapPoint = null;
     this.quickShape = null;

@@ -20,27 +20,49 @@ export function shouldTriggerLongPress({ movedPx, pathPx }) {
 }
 
 /**
- * Snaps a 2D target point relative to `anchor` onto 0°/45°/90° axes (±thresholdDeg)
- * or perpendicular (90° ± thresholdDeg) to an optional previous segment direction `prevDir`.
+ * Snaps a 2D target point relative to `anchor` onto 0°/45°/90° axes with boundary hysteresis
+ * (enter at ±6°, exit at ±9° by default) or perpendicular (90°) to an optional previous segment `prevDir`.
  */
 export function snapAngle2D(anchor, pt, options = {}) {
   const stepDeg = options.stepDeg ?? 45;
-  const thresholdDeg = options.thresholdDeg ?? 7;
+  const enterThresholdDeg = options.enterThresholdDeg ?? options.thresholdDeg ?? 6;
+  const exitThresholdDeg = options.exitThresholdDeg ?? Math.max(9, enterThresholdDeg + 3);
+  const lockedAxisDeg = options.lockedAxisDeg ?? null;
+  const lockedIsPerp = Boolean(options.lockedIsPerp);
   const prevDir = options.prevDir || null;
 
   const dx = pt.x - anchor.x;
   const dy = pt.y - anchor.y;
   const len = Math.hypot(dx, dy);
   if (len < 1e-4) {
-    return { point: { x: pt.x, y: pt.y }, snapped: false, angleDeg: 0, isPerp: false };
+    return { point: { x: pt.x, y: pt.y }, snapped: false, angleDeg: 0, lockedAxisDeg: null, isPerp: false };
   }
 
   const rawDeg = Math.atan2(dy, dx) * DEG;
 
-  // Check 0 / 45 / 90 / 135 / 180 / ... axis lock first
+  // Hysteresis: if already locked to an axis/perp angle, stay locked until exceeding ±exitThresholdDeg (9°)
+  if (lockedAxisDeg !== null && Number.isFinite(lockedAxisDeg)) {
+    const diff = Math.abs(((rawDeg - lockedAxisDeg + 540) % 360) - 180);
+    if (diff <= exitThresholdDeg) {
+      const r = lockedAxisDeg * RAD;
+      const normDeg = ((Math.round(lockedAxisDeg) % 360) + 360) % 360;
+      return {
+        point: {
+          x: anchor.x + Math.cos(r) * len,
+          y: anchor.y + Math.sin(r) * len,
+        },
+        snapped: true,
+        angleDeg: lockedIsPerp ? 90 : normDeg,
+        lockedAxisDeg,
+        isPerp: lockedIsPerp,
+      };
+    }
+  }
+
+  // Entry lock: 0 / 45 / 90 / 135 / 180 / ... within ±enterThresholdDeg (6°)
   const nearestAxis = Math.round(rawDeg / stepDeg) * stepDeg;
   const axisDiff = Math.abs(rawDeg - nearestAxis);
-  if (axisDiff <= thresholdDeg) {
+  if (axisDiff <= enterThresholdDeg) {
     const r = nearestAxis * RAD;
     const normDeg = ((nearestAxis % 360) + 360) % 360;
     return {
@@ -50,18 +72,20 @@ export function snapAngle2D(anchor, pt, options = {}) {
       },
       snapped: true,
       angleDeg: normDeg,
+      lockedAxisDeg: normDeg,
       isPerp: false,
     };
   }
 
-  // Check perpendicular (90° ± thresholdDeg) to previous segment direction if provided
+  // Entry lock: perpendicular (90° ± enterThresholdDeg) to previous segment direction if provided
   if (prevDir && Math.hypot(prevDir.x, prevDir.y) > 1e-5) {
     const prevAngle = Math.atan2(prevDir.y, prevDir.x) * DEG;
     for (const offset of [90, -90]) {
       const targetDeg = prevAngle + offset;
-      let diff = ((rawDeg - targetDeg + 540) % 360) - 180;
-      if (Math.abs(diff) <= thresholdDeg) {
+      const diff = ((rawDeg - targetDeg + 540) % 360) - 180;
+      if (Math.abs(diff) <= enterThresholdDeg) {
         const r = targetDeg * RAD;
+        const normTarget = ((targetDeg % 360) + 360) % 360;
         return {
           point: {
             x: anchor.x + Math.cos(r) * len,
@@ -69,6 +93,7 @@ export function snapAngle2D(anchor, pt, options = {}) {
           },
           snapped: true,
           angleDeg: 90,
+          lockedAxisDeg: normTarget,
           isPerp: true,
         };
       }
@@ -79,6 +104,7 @@ export function snapAngle2D(anchor, pt, options = {}) {
     point: { x: pt.x, y: pt.y },
     snapped: false,
     angleDeg: Math.round(((rawDeg % 360) + 360) % 360),
+    lockedAxisDeg: null,
     isPerp: false,
   };
 }
@@ -200,7 +226,7 @@ export function detectQuickShape(rawPoints2D) {
   if (cleaned.type === 'line') {
     const s = cleaned.params.start;
     const e = cleaned.params.end;
-    const snapped = snapAngle2D(s, e, { stepDeg: 45, thresholdDeg: 7 });
+    const snapped = snapAngle2D(s, e, { stepDeg: 45, enterThresholdDeg: 6, exitThresholdDeg: 9 });
     const endPt = snapped.point;
     const length = Math.round(dist2(s, endPt) * 100) / 100;
     return {
@@ -209,7 +235,7 @@ export function detectQuickShape(rawPoints2D) {
       closed: false,
       label: snapped.snapped ? `Snapped: Line (${snapped.angleDeg}°)` : 'Snapped: Line',
       points: [s, endPt],
-      params: { start: s, end: endPt, length, angleDeg: snapped.angleDeg },
+      params: { start: s, end: endPt, length, angleDeg: snapped.angleDeg, lockedAxisDeg: snapped.lockedAxisDeg },
     };
   }
 
@@ -322,12 +348,17 @@ export function adjustQuickShapeLive(shape, dragPt2D) {
 
   if (shape.kind === 'line') {
     const start = shape.params.start;
-    const snapped = snapAngle2D(start, dragPt2D, { stepDeg: 45, thresholdDeg: 7 });
+    const snapped = snapAngle2D(start, dragPt2D, {
+      stepDeg: 45,
+      enterThresholdDeg: 6,
+      exitThresholdDeg: 9,
+      lockedAxisDeg: shape.params.lockedAxisDeg ?? null,
+    });
     const length = Math.round(dist2(start, snapped.point) * 100) / 100;
     return {
       ...shape,
       points: [start, snapped.point],
-      params: { ...shape.params, end: snapped.point, length, angleDeg: snapped.angleDeg },
+      params: { ...shape.params, end: snapped.point, length, angleDeg: snapped.angleDeg, lockedAxisDeg: snapped.lockedAxisDeg },
       label: snapped.snapped ? `Line: ${length.toFixed(1)} mm · ${snapped.angleDeg}°` : `Line: ${length.toFixed(1)} mm`,
     };
   }
