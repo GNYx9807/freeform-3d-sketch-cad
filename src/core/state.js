@@ -270,6 +270,12 @@ export class AppState {
     this.ghostSketches = false;
     this.snapEnabled = true;
     this.autoChain = true;
+    this.penMode = 'solid'; // 'solid' | 'ribbon' | 'wire'
+    this.organicSmooth = true;
+    this.defaultSolidHeight = 6;
+    this.defaultRibbonWidth = 4;
+    this.defaultRibbonThickness = 4;
+    this.defaultRibbonProfile = 'rectangular';
     this.history = [];
     this.historyIndex = -1;
     this.listeners = new Set();
@@ -329,6 +335,7 @@ export class AppState {
       mirror: { ...this.mirror },
       materialMode: this.materialMode,
       ghostSketches: Boolean(this.ghostSketches),
+      penMode: this.penMode,
       workplane: {
         mode: this.planeMode,
         depthOffset: this.depthOffset,

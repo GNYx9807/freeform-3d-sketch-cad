@@ -651,3 +651,96 @@ export function autoCleanSketch(rawPoints2D, options = {}) {
     points: blended,
   };
 }
+
+function rdpSimplify(pts, epsilon) {
+  if (!pts || pts.length <= 2) return pts ? pts.map((p) => ({ x: p.x, y: p.y })) : [];
+  let maxDist = 0;
+  let index = 0;
+  const start = pts[0];
+  const end = pts[pts.length - 1];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const d = pointToSegmentDist(pts[i], start, end);
+    if (d > maxDist) {
+      maxDist = d;
+      index = i;
+    }
+  }
+  if (maxDist > epsilon) {
+    const left = rdpSimplify(pts.slice(0, index + 1), epsilon);
+    const right = rdpSimplify(pts.slice(index), epsilon);
+    return left.slice(0, -1).concat(right);
+  }
+  return [{ x: start.x, y: start.y }, { x: end.x, y: end.y }];
+}
+
+/**
+ * Organic tremor-filtering smoother for freehand CAD strokes.
+ * Filters hand jitter with RDP + Chaikin smoothing without forcing shapes into boxes/circles.
+ */
+export function smoothOrganicStroke(rawPoints2D, options = {}) {
+  const filtered = deduplicatePoints(rawPoints2D, 0.45);
+  if (filtered.length < 2) {
+    return {
+      type: 'freeform',
+      closed: false,
+      confidence: 1.0,
+      params: { closed: false, smoothness: 0 },
+      cleanPoints: filtered,
+      rawPoints: filtered,
+      points: filtered,
+    };
+  }
+
+  const bb = boundingBox2D(filtered);
+  const startEndDist = dist2(filtered[0], filtered[filtered.length - 1]);
+  const closeThreshold = Math.max(12, bb.diag * 0.28);
+  const autoClose = options.autoClose !== false;
+  const isClosed = options.forceClosed === true
+    ? true
+    : options.forceClosed === false
+      ? false
+      : autoClose && filtered.length >= 6 && startEndDist <= closeThreshold;
+
+  const workPts = isClosed && startEndDist < 0.8 && filtered.length > 3
+    ? filtered.slice(0, -1)
+    : filtered;
+
+  const epsilon = Math.max(0.4, bb.diag * 0.008);
+  let simplified;
+  if (isClosed && workPts.length >= 6) {
+    // Split closed contour at farthest vertex from start so RDP preserves the loop cleanly
+    let farIdx = 1;
+    let farDist = -1;
+    for (let i = 1; i < workPts.length; i++) {
+      const d = dist2(workPts[0], workPts[i]);
+      if (d > farDist) {
+        farDist = d;
+        farIdx = i;
+      }
+    }
+    const halfA = rdpSimplify(workPts.slice(0, farIdx + 1), epsilon);
+    const halfB = rdpSimplify(workPts.slice(farIdx).concat([workPts[0]]), epsilon);
+    simplified = halfA.slice(0, -1).concat(halfB.slice(0, -1));
+    if (simplified.length < 3) simplified = workPts;
+  } else {
+    simplified = rdpSimplify(workPts, epsilon);
+  }
+
+  const smoothed = chaikinSmooth(simplified, 2, isClosed);
+  const len = polylineLength(smoothed, isClosed);
+  const targetCount = Math.min(96, Math.max(24, Math.round(len / 2.5)));
+  let cleanPoints = resamplePolyline(smoothed, targetCount, isClosed);
+  if (isClosed) {
+    cleanPoints = ensureCCW(cleanPoints);
+  }
+
+  return {
+    type: 'freeform',
+    closed: isClosed,
+    confidence: 1.0,
+    params: { closed: isClosed, smoothness: 0.7 },
+    cleanPoints,
+    rawPoints: filtered.map((p) => ({ x: p.x, y: p.y })),
+    points: cleanPoints.map((p) => ({ x: p.x, y: p.y })),
+  };
+}

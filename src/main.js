@@ -1,9 +1,11 @@
 import './styles.css';
 import * as THREE from 'three';
-import { AppState, nextId, syncIdCounter, sanitizeSnapshot } from './core/state.js';
-import { autoCleanSketch, generatePointsFromParams, ensureCCW } from './sketch/autoClean.js';
+import { AppState, nextId, syncIdCounter, sanitizeSnapshot, serializePlane, deserializePlane } from './core/state.js';
+import { autoCleanSketch, smoothOrganicStroke, generatePointsFromParams, ensureCCW, boundingBox2D } from './sketch/autoClean.js';
 import { createExtrudeGeometry } from './geometry/extrude.js';
-import { createTubeGeometry } from './geometry/tube.js';
+import { createTubeGeometry, createRibbonGeometry } from './geometry/tube.js';
+import { sliceSolidWithCurve } from './modeling/sliceTool.js';
+import { computeCalibrationScaleFactor } from './scene/referenceImage.js';
 import { createLoftGeometry } from './geometry/loft.js';
 import { performBoolean } from './geometry/boolean.js';
 import { createMirroredGeometry, getActiveMirrorCombos } from './geometry/mirror.js';
@@ -83,6 +85,9 @@ class SketchCADApp {
         this.ui.syncHeader(this.state, label, Boolean(this.sceneMgr.workplane.surfaceLock));
       },
       onPushPullCommit: (sketch, height) => this.extrudeSketch(sketch, height, 0, this.state.pushPullOp),
+      onSolidPushPullCommit: (solid, height) => this.updateAutoSolidHeight(solid, height),
+      onSolidThicknessCommit: (solid, height) => this.updateAutoSolidHeight(solid, height),
+      onRibbonDimsCommit: (solid, w, t) => this.updateRibbonDimensions(solid, w, t),
       onTransformChange: () => this.syncFromTransformGizmo(),
       onTransformCommit: () => {
         this.state.pushHistory();
@@ -122,9 +127,20 @@ class SketchCADApp {
           canvas,
           this.state.sketches
         ),
+      findMagneticAnchor: (clientX, clientY, pointerType, raycaster) =>
+        this.sceneMgr.snapMgr.findMagneticAnchor(
+          clientX,
+          clientY,
+          pointerType,
+          this.sceneMgr.camera,
+          canvas,
+          this.state.sketches,
+          this.sceneMgr.getVisibleSolidMeshes(),
+          raycaster
+        ),
       clearSnapIndicator: () => this.sceneMgr.snapMgr.clear(),
-      onHoverPoint: (worldPt, planeNormal, showRing) => {
-        this.sceneMgr.reticle.update(worldPt, planeNormal, { showRing });
+      onHoverPoint: (worldPt, planeNormal, opts) => {
+        this.sceneMgr.reticle.update(worldPt, planeNormal, typeof opts === 'boolean' ? { showRing: opts } : opts);
         this.sceneMgr.requestRender();
       },
       onHoverLeave: () => {
@@ -143,10 +159,10 @@ class SketchCADApp {
         this.ui.syncHeader(this.state, this.sceneMgr.workplane.getActivePlane().label, false);
       },
       onStrokeStart: (hitPt, plane) => {
-        this.sceneMgr.updateLiveStroke([this.sceneMgr.workplane.projectPointTo2D(hitPt, plane)], plane);
+        this.sceneMgr.updateLiveStroke([this.sceneMgr.workplane.projectPointTo2D(hitPt, plane)], plane, this.state.mirror.x);
       },
       onStrokeUpdate: (pts2D, plane, clientX, clientY) => {
-        this.sceneMgr.updateLiveStroke(pts2D, plane);
+        this.sceneMgr.updateLiveStroke(pts2D, plane, this.state.mirror.x);
         if (typeof clientX === 'number') {
           this.sceneMgr.liveDim.updateCursor(pts2D, clientX, clientY);
         }
@@ -156,11 +172,21 @@ class SketchCADApp {
         this.sceneMgr.liveDim.hideCursor();
         this.createSketchFromStroke(rawPts2D, plane, snapInfo);
       },
+      getSliceTargetCenter: () => this.getSliceTargetCenter(),
+      onSliceStrokeEnd: (rawPts2D, viewPlane) => {
+        this.sceneMgr.clearLiveStroke();
+        this.sceneMgr.liveDim.hideCursor();
+        this.performKnifeSlice(rawPts2D, viewPlane);
+      },
       onStrokeCancel: () => {
         this.sceneMgr.clearLiveStroke();
         this.sceneMgr.liveDim.hideCursor();
       },
       onClickSelect: (ndc, event) => {
+        if (this.state.tool === 'calibrateImage') {
+          this.pickCalibrationPoint(ndc);
+          return;
+        }
         if (this.state.tool === 'layflat') {
           this.layFlatAtClick(ndc);
           return;
@@ -360,18 +386,63 @@ class SketchCADApp {
       else if (key === 'b') this.setTool('subtract');
       else if (key === 'f') this.setTool('layflat');
       else if (key === 'm') this.setTool('measure');
+      else if (key === 'k') this.setTool('slice');
       else if (key === 'escape') {
         this.sceneMgr.measureTool.clear();
+        this.resolvePendingSlice('cancel');
+        this.cancelReferenceCalibration();
         this.setTool('select');
       }
     });
   }
 
   createSketchFromStroke(rawPts2D, plane, snapInfo = null) {
-    const result = autoCleanSketch(rawPts2D, { snapStrength: 1.0 });
+    const penMode = this.state.penMode || 'solid';
+    const useOrganic = this.state.organicSmooth !== false;
+    const result = useOrganic
+      ? smoothOrganicStroke(rawPts2D, { autoClose: penMode !== 'ribbon' })
+      : autoCleanSketch(rawPts2D, { snapStrength: 1.0 });
 
-    // Preserve exact snapped 3D endpoint coordinates so angle-snap never drifts off the target vertex
-    if (result.type === 'line' && snapInfo) {
+    // Instant 3D Mode 1: Katı (Auto-Solid)
+    if (penMode === 'solid') {
+      const pts = result.cleanPoints || result.points;
+      const bb = pts.length >= 2 ? boundingBox2D(pts) : { width: 0, height: 0 };
+      if (result.closed && pts.length >= 3 && bb.width > 1.5 && bb.height > 1.5) {
+        try {
+          const height = this.state.defaultSolidHeight || 6;
+          const geo = createExtrudeGeometry(pts, plane, { height, bevel: 0 });
+          const meta = {
+            sourceType: 'autoSolid',
+            height,
+            bevel: 0,
+            points2D: pts.map((p) => ({ x: p.x, y: p.y })),
+            plane: serializePlane(plane),
+            hostSolidId: snapInfo?.hostSolidId || null,
+          };
+          const solid = this.addSolidWithMirror(`Katı ${this.state.solids.size + 1}`, 'extrude', geo, meta);
+          this.state.selectedIds = [solid.id];
+          this.state.pushHistory();
+          this.refreshUI();
+          this.ui.showToast(`Anında 3D Katı (${height} mm) oluşturuldu.`);
+          return;
+        } catch (err) {
+          this.ui.showToast(`Katı oluşturulamadı: ${err.message}`);
+        }
+      }
+      // Open/thin stroke in Katı mode gracefully becomes a watertight Şerit
+      this.createRibbonFromPoints(pts, plane, result.closed, snapInfo);
+      return;
+    }
+
+    // Instant 3D Mode 2: Şerit (Ribbon / Frame)
+    if (penMode === 'ribbon') {
+      const pts = result.cleanPoints || result.points;
+      this.createRibbonFromPoints(pts, plane, result.closed, snapInfo);
+      return;
+    }
+
+    // Classic Wire Mode (Tel): preserve exact snapped 3D endpoint coordinates when clean-recognized
+    if (!useOrganic && result.type === 'line' && snapInfo) {
       if (snapInfo.startSnapPoint) {
         const s2 = this.sceneMgr.workplane.projectPointTo2D(snapInfo.startSnapPoint, plane);
         result.params.start = { x: s2.x, y: s2.y };
@@ -445,6 +516,142 @@ class SketchCADApp {
     this.state.pushHistory();
     this.refreshUI();
     this.ui.showToast(chainedMsg || `Recognized ${result.type}${result.closed ? ' (closed)' : ' (open)'}`);
+  }
+
+  createRibbonFromPoints(pts2D, plane, closed = false, snapInfo = null) {
+    if (!pts2D || pts2D.length < 2) return null;
+    try {
+      const width = this.state.defaultRibbonWidth || 4;
+      const thickness = this.state.defaultRibbonThickness || 4;
+      const profile = this.state.defaultRibbonProfile || 'rectangular';
+      const pts3 = pts2D.map((p) => plane2DTo3D(p, plane));
+      const geo = createRibbonGeometry(pts3, {
+        width,
+        thickness,
+        profile,
+        closed,
+        planeNormal: plane.normal,
+      });
+      const meta = {
+        sourceType: 'ribbon',
+        width,
+        thickness,
+        profile,
+        closed,
+        points3D: pts3.map((p) => [p.x, p.y, p.z]),
+        plane: serializePlane(plane),
+        hostSolidId: snapInfo?.hostSolidId || null,
+      };
+      const solid = this.addSolidWithMirror(`Şerit ${this.state.solids.size + 1}`, 'ribbon', geo, meta);
+      this.state.selectedIds = [solid.id];
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Anında 3D Şerit (${width}×${thickness} mm) oluşturuldu.`);
+      return solid;
+    } catch (err) {
+      this.ui.showToast(`Şerit oluşturulamadı: ${err.message}`);
+      return null;
+    }
+  }
+
+  setPenMode(mode) {
+    this.state.penMode = ['solid', 'ribbon', 'wire'].includes(mode) ? mode : 'solid';
+    this.state.tool = 'sketch';
+    this.refreshUI();
+  }
+
+  applySnapShapeToSketch(id) {
+    const sk = this.state.sketches.get(id);
+    if (!sk || sk.is3DPolyline) return;
+    const cleaned = autoCleanSketch(sk.rawPoints, { snapStrength: 1.0, forceClosed: sk.closed });
+    sk.type = cleaned.type;
+    sk.params = cleaned.params;
+    sk.confidence = cleaned.confidence;
+    sk.cleanPoints = cleaned.cleanPoints;
+    sk.points = cleaned.points;
+    sk.mode = 'clean';
+    this.state.pushHistory();
+    this.refreshUI();
+    this.ui.showToast(`Şekil hizalandı: ${cleaned.type}`);
+  }
+
+  updateAutoSolidHeight(solid, newHeight) {
+    if (!solid || solid.meta?.sourceType !== 'autoSolid') return;
+    const h = Math.round(newHeight * 100) / 100;
+    if (Math.abs(h) < 0.5) return;
+
+    const plane = deserializePlane(solid.meta.plane);
+    const hostId = solid.meta.hostSolidId;
+    const host = hostId ? this.state.solids.get(hostId) : null;
+
+    // Push negative into host solid -> CSG Subtract cutout!
+    if (h < 0 && host && host.id !== solid.id && host.visible) {
+      try {
+        const cutterGeo = createExtrudeGeometry(solid.meta.points2D, plane, { height: h, bevel: 0 });
+        const matHost = new THREE.Matrix4().compose(
+          host.position,
+          new THREE.Quaternion().setFromEuler(host.rotation),
+          host.scale
+        );
+        const resultGeo = performBoolean(host.geometry, matHost, cutterGeo, null, 'subtract');
+        host.geometry.dispose();
+        host.geometry = resultGeo;
+        host.position.set(0, 0, 0);
+        host.rotation.set(0, 0, 0);
+        host.scale.set(1, 1, 1);
+        cutterGeo.dispose();
+
+        solid.geometry.dispose();
+        this.state.solids.delete(solid.id);
+        this.state.selectedIds = [host.id];
+        this.state.pushHistory();
+        this.refreshUI();
+        this.ui.showToast(`Kesme uygulandı (${h} mm).`);
+      } catch (err) {
+        this.ui.showToast(`Kesme hatası: ${err.message}`);
+      }
+      return;
+    }
+
+    try {
+      const geo = createExtrudeGeometry(solid.meta.points2D, plane, { height: h, bevel: solid.meta.bevel || 0 });
+      solid.geometry.dispose();
+      solid.geometry = geo;
+      solid.meta.height = h;
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Kalınlık güncellendi: ${h} mm`);
+    } catch (err) {
+      this.ui.showToast(`Kalınlık hatası: ${err.message}`);
+    }
+  }
+
+  updateRibbonDimensions(solid, newWidth, newThickness, newProfile = null) {
+    if (!solid || solid.meta?.sourceType !== 'ribbon') return;
+    const w = Math.max(0.6, Math.round(newWidth * 100) / 100);
+    const t = Math.max(0.6, Math.round(newThickness * 100) / 100);
+    const profile = newProfile || solid.meta.profile || 'rectangular';
+    try {
+      const plane = deserializePlane(solid.meta.plane);
+      const pts3 = solid.meta.points3D.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+      const geo = createRibbonGeometry(pts3, {
+        width: w,
+        thickness: t,
+        profile,
+        closed: Boolean(solid.meta.closed),
+        planeNormal: plane.normal,
+      });
+      solid.geometry.dispose();
+      solid.geometry = geo;
+      solid.meta.width = w;
+      solid.meta.thickness = t;
+      solid.meta.profile = profile;
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Şerit güncellendi: ${w} × ${t} mm`);
+    } catch (err) {
+      this.ui.showToast(`Şerit hatası: ${err.message}`);
+    }
   }
 
   lookAtActivePlane(durationMs = 250) {
@@ -723,6 +930,12 @@ class SketchCADApp {
       this.ui.showToast('Measure active: click two points/vertices to measure in mm.');
       return;
     }
+    if (tool === 'slice') {
+      this.state.tool = 'slice';
+      this.refreshUI();
+      this.ui.showToast('Kes (Slice) aktif: katının üstünden düz veya kavisli bir çizgi çekin.');
+      return;
+    }
     if (tool === 'fastener') {
       this.state.tool = 'fastener';
       this.ui.toggleFastenerPanel(true);
@@ -737,6 +950,226 @@ class SketchCADApp {
 
     this.state.tool = tool;
     this.refreshUI();
+  }
+
+  setRibbonThicknessMode(val) {
+    this.state.defaultRibbonThickness = val;
+  }
+
+  getSliceTargetSolid() {
+    const selected = this.state.selectedIds
+      .map((id) => this.state.solids.get(id))
+      .find((s) => s && s.visible);
+    if (selected) return selected;
+    return Array.from(this.state.solids.values()).find((s) => s.visible) || null;
+  }
+
+  getSliceTargetCenter() {
+    const target = this.getSliceTargetSolid();
+    if (!target) return this.sceneMgr.controls.target.clone();
+    target.geometry.computeBoundingBox();
+    const bb = target.geometry.boundingBox.clone();
+    const mat = new THREE.Matrix4().compose(
+      target.position,
+      new THREE.Quaternion().setFromEuler(target.rotation),
+      target.scale
+    );
+    bb.applyMatrix4(mat);
+    const c = new THREE.Vector3();
+    bb.getCenter(c);
+    return c;
+  }
+
+  performKnifeSlice(pts2D, viewPlane) {
+    const target = this.getSliceTargetSolid();
+    if (!target) {
+      this.ui.showToast('Kesilecek görünür bir 3D katı yok.');
+      return null;
+    }
+    try {
+      const mat = new THREE.Matrix4().compose(
+        target.position,
+        new THREE.Quaternion().setFromEuler(target.rotation),
+        target.scale
+      );
+      const res = sliceSolidWithCurve(target.geometry, mat, pts2D, viewPlane);
+      if (!res.sliced) {
+        this.ui.showToast(res.reason || 'Kesim çizgisi katıyı ikiye bölmedi.');
+        return null;
+      }
+
+      if (this.pendingSlice) this.resolvePendingSlice('cancel');
+      this.pendingSlice = {
+        targetId: target.id,
+        wasVisible: target.visible,
+        ...res,
+      };
+      target.visible = false;
+      this.sceneMgr.syncSolids(
+        this.state.solids,
+        this.state.selectedIds,
+        this.state.materialMode,
+        this.state.transformMode,
+        this.state.tool
+      );
+      this.sceneMgr.showSlicePreview(res.partA, res.partB, res.smaller);
+      const bar = document.getElementById('slice-bar');
+      if (bar) bar.hidden = false;
+      this.ui.showToast('Kesim önizlemesi hazır — tutulacak parçayı seçin.');
+      return res;
+    } catch (err) {
+      this.ui.showToast(`Kesim hatası: ${err.message}`);
+      return null;
+    }
+  }
+
+  resolvePendingSlice(choice) {
+    if (!this.pendingSlice) return;
+    const { targetId, wasVisible, partA, partB } = this.pendingSlice;
+    this.pendingSlice = null;
+    this.sceneMgr.clearSlicePreview();
+    const bar = document.getElementById('slice-bar');
+    if (bar) bar.hidden = true;
+
+    const target = this.state.solids.get(targetId);
+    if (choice === 'cancel' || !target) {
+      partA?.dispose();
+      partB?.dispose();
+      if (target) target.visible = wasVisible;
+      this.refreshUI();
+      return;
+    }
+
+    target.geometry.dispose();
+    this.state.solids.delete(target.id);
+
+    const created = [];
+    if (choice === 'dropA') {
+      partA.dispose();
+      const kept = this.createSolidRecord(`${target.name}`, 'slice', partB, {});
+      this.state.solids.set(kept.id, kept);
+      created.push(kept.id);
+    } else if (choice === 'dropB') {
+      partB.dispose();
+      const kept = this.createSolidRecord(`${target.name}`, 'slice', partA, {});
+      this.state.solids.set(kept.id, kept);
+      created.push(kept.id);
+    } else {
+      const a = this.createSolidRecord(`${target.name} A`, 'slice', partA, {});
+      const b = this.createSolidRecord(`${target.name} B`, 'slice', partB, {});
+      this.state.solids.set(a.id, a);
+      this.state.solids.set(b.id, b);
+      created.push(a.id, b.id);
+    }
+
+    this.state.selectedIds = created;
+    this.state.tool = 'select';
+    this.state.pushHistory();
+    this.refreshUI();
+    this.ui.showToast(choice === 'keepBoth' ? 'Katı iki su geçirmez parçaya bölündü.' : 'Kesim uygulandı.');
+  }
+
+  async loadReferenceImageFile(file) {
+    try {
+      const plane = this.sceneMgr.workplane.getActivePlane(true);
+      await this.sceneMgr.refImage.loadFromFile(file, plane);
+      const bar = document.getElementById('ref-image-bar');
+      if (bar) bar.hidden = false;
+      this.sceneMgr.requestRender();
+      this.ui.showToast('Referans fotoğraf eklendi — Ölçekle (2 Nokta) ile mm kalibre edebilirsiniz.');
+    } catch (err) {
+      this.ui.showToast(`Fotoğraf yüklenemedi: ${err.message}`);
+    }
+  }
+
+  loadReferenceImageElement(img) {
+    const plane = this.sceneMgr.workplane.getActivePlane(true);
+    const info = this.sceneMgr.refImage.loadFromImageElement(img, plane);
+    const bar = document.getElementById('ref-image-bar');
+    if (bar) bar.hidden = false;
+    this.sceneMgr.requestRender();
+    return info;
+  }
+
+  setReferenceImageOpacity(opacity) {
+    this.sceneMgr.refImage.setOpacity(opacity);
+    this.sceneMgr.requestRender();
+  }
+
+  toggleReferenceImageVisible() {
+    const next = !this.sceneMgr.refImage.visible;
+    this.sceneMgr.refImage.setVisible(next);
+    this.sceneMgr.requestRender();
+    return next;
+  }
+
+  removeReferenceImage() {
+    this.cancelReferenceCalibration();
+    this.sceneMgr.refImage.clear();
+    const bar = document.getElementById('ref-image-bar');
+    if (bar) bar.hidden = true;
+    this.sceneMgr.requestRender();
+    this.ui.showToast('Referans fotoğraf kaldırıldı.');
+  }
+
+  startReferenceCalibration() {
+    if (!this.sceneMgr.refImage.hasImage()) return;
+    this.calPoints = [];
+    this.state.tool = 'calibrateImage';
+    this.refreshUI();
+    this.ui.showToast('Fotoğrafta bilinen 1. noktaya tıklayın.');
+  }
+
+  pickCalibrationPoint(ndc) {
+    const plane = this.sceneMgr.refImage.plane || this.sceneMgr.workplane.getActivePlane(true);
+    this.sceneMgr.raycaster.setFromCamera(ndc, this.sceneMgr.camera);
+    const threePlane = new THREE.Plane().setFromNormalAndCoplanarPoint(plane.normal, plane.origin);
+    const pt = new THREE.Vector3();
+    if (!this.sceneMgr.raycaster.ray.intersectPlane(threePlane, pt)) return;
+
+    this.calPoints = this.calPoints || [];
+    this.calPoints.push(pt);
+    if (this.calPoints.length === 1) {
+      this.ui.showToast('1. nokta seçildi. Şimdi 2. noktaya tıklayın.');
+      return;
+    }
+
+    const pop = document.getElementById('ref-cal-popover');
+    if (pop) pop.hidden = false;
+    const inp = document.getElementById('ref-cal-mm');
+    if (inp && this.numpad?.isTouchMode?.()) {
+      this.numpad.openFor(inp);
+    } else if (inp) {
+      inp.focus();
+      inp.select();
+    }
+    this.ui.showToast('İki nokta arası gerçek mm değerini girin.');
+  }
+
+  applyReferenceCalibration(targetMm) {
+    if (!this.calPoints || this.calPoints.length < 2) return null;
+    const res = computeCalibrationScaleFactor(this.calPoints[0], this.calPoints[1], targetMm);
+    if (!res.valid) {
+      this.ui.showToast('Geçersiz kalibrasyon noktaları veya mesafe.');
+      return null;
+    }
+    this.sceneMgr.refImage.applyScaleFactor(res.scaleFactor);
+    this.cancelReferenceCalibration();
+    this.state.tool = 'sketch';
+    this.refreshUI();
+    this.sceneMgr.requestRender();
+    this.ui.showToast(`Fotoğraf ${targetMm} mm olarak kalibre edildi (×${res.scaleFactor.toFixed(2)}).`);
+    return res;
+  }
+
+  cancelReferenceCalibration() {
+    this.calPoints = [];
+    const pop = document.getElementById('ref-cal-popover');
+    if (pop) pop.hidden = true;
+    if (this.state.tool === 'calibrateImage') {
+      this.state.tool = 'sketch';
+      this.refreshUI();
+    }
   }
 
   shellSolid(solid, wallThicknessMm = 2.5, openFace = 'top') {
@@ -1375,7 +1808,7 @@ class SketchCADApp {
       this.state.transformMode,
       this.state.tool
     );
-    this.sceneMgr.syncPushPullHandle(this.state.sketches, this.state.selectedIds);
+    this.sceneMgr.syncPushPullHandle(this.state.sketches, this.state.solids, this.state.selectedIds);
     this.updateMetrics();
   }
 

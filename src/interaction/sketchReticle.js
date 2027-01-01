@@ -89,6 +89,13 @@ export class SketchReticle {
     }
 
     const showRing = options.showRing !== false;
+    const anchorKind = options.anchorKind || 'plane';
+    const ringColor = anchorKind === 'surface'
+      ? 0xf59e0b
+      : anchorKind === 'edge' || anchorKind === 'curve'
+        ? 0x34d399
+        : 0x38bdf8;
+    this.ringMesh.material.color.setHex(ringColor);
     this.group.visible = true;
     this.reticleNode.visible = showRing;
     this.reticleNode.position.copy(worldPoint);
@@ -147,5 +154,17 @@ export class SketchReticle {
     this.floorDot.visible = false;
     this.hasHeightLabel = false;
     if (this.labelEl) this.labelEl.hidden = true;
+  }
+
+  dispose() {
+    this.ringMesh.geometry?.dispose();
+    this.ringMesh.material?.dispose();
+    this.dotMesh.geometry?.dispose();
+    this.dotMesh.material?.dispose();
+    this.dropLine.geometry?.dispose();
+    this.dropLine.material?.dispose();
+    this.floorDot.geometry?.dispose();
+    this.floorDot.material?.dispose();
+    this.scene.remove(this.group);
   }
 }

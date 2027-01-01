@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { Brush, Evaluator, ADDITION, SUBTRACTION } from 'three-bvh-csg';
+import { Brush, Evaluator, ADDITION, SUBTRACTION, INTERSECTION } from 'three-bvh-csg';
 import { ensureOutwardNormals, ensureUVAttribute, mergeAndWeld, resolveTJunctions, stitchBoundaryMicroGaps } from './manifold.js';
 
 const sharedEvaluator = new Evaluator();
@@ -22,7 +22,7 @@ function prepareBrushGeometry(geometry, matrix) {
  * Always returns a welded, T-junction-resolved, outward-facing indexed BufferGeometry.
  */
 export function performBoolean(geoA, matrixA, geoB, matrixB, operation = 'union') {
-  const op = operation === 'subtract' ? SUBTRACTION : ADDITION;
+  const op = operation === 'subtract' ? SUBTRACTION : operation === 'intersect' ? INTERSECTION : ADDITION;
 
   const prepA = prepareBrushGeometry(geoA, matrixA);
   const prepB = prepareBrushGeometry(geoB, matrixB);

@@ -4,11 +4,12 @@ import { TransformControls } from 'three/examples/jsm/controls/TransformControls
 import { plane2DTo3D } from '../geometry/manifold.js';
 import { getSolidMaterial } from '../geometry/materials.js';
 import { WorkplaneManager, computeLookAtPlaneCameraPose } from '../interaction/workplane.js';
-import { PushPullHandle } from '../interaction/pushPullHandle.js';
+import { PushPullGizmo } from '../interaction/pushPullGizmo.js';
 import { MeasureTool } from '../interaction/measureTool.js';
 import { LiveDimensionOverlay } from '../interaction/liveDimension.js';
 import { SketchSnapManager } from '../interaction/sketchSnap.js';
 import { SketchReticle } from '../interaction/sketchReticle.js';
+import { ReferenceImageManager } from './referenceImage.js';
 import { getSketchWorldPoints } from '../sketch/chain.js';
 
 export class SceneManager {
@@ -116,8 +117,11 @@ export class SceneManager {
     });
 
     this.workplane = new WorkplaneManager(this.scene);
-    this.pushPull = new PushPullHandle(this.scene, this.camera, {
+    this.pushPull = new PushPullGizmo(this.scene, this.camera, canvas, {
       onCommit: (sketch, height) => this.cb.onPushPullCommit?.(sketch, height),
+      onSolidPushPullCommit: (solid, height) => this.cb.onSolidPushPullCommit?.(solid, height),
+      onSolidThicknessCommit: (solid, height) => this.cb.onSolidThicknessCommit?.(solid, height),
+      onRibbonDimsCommit: (solid, w, t) => this.cb.onRibbonDimsCommit?.(solid, w, t),
     });
     this.measureTool = new MeasureTool(this.scene, this.camera, document.getElementById('measure-label'));
     this.liveDim = new LiveDimensionOverlay(this.camera, canvas, {
@@ -125,6 +129,10 @@ export class SceneManager {
     });
     this.snapMgr = new SketchSnapManager(document.getElementById('snap-indicator'));
     this.reticle = new SketchReticle(this.scene, this.camera, canvas, document.getElementById('reticle-height-label'));
+    this.refImage = new ReferenceImageManager(this.scene);
+    this.slicePreviewGroup = new THREE.Group();
+    this.slicePreviewGroup.name = 'SlicePreviewGroup';
+    this.scene.add(this.slicePreviewGroup);
 
     // Mirror plane indicators
     this.mirrorPlanes = {
@@ -155,6 +163,16 @@ export class SceneManager {
     this.previewLine.visible = false;
     this.previewLine.frustumCulled = false;
     this.scene.add(this.previewLine);
+
+    // Pre-allocated live Mirror X preview line (zero per-frame allocation)
+    const mirrorGeo = new THREE.BufferGeometry();
+    mirrorGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(this.previewMaxPoints * 3), 3));
+    mirrorGeo.setDrawRange(0, 0);
+    const mirrorMat = new THREE.LineBasicMaterial({ color: 0xf87171, transparent: true, opacity: 0.85 });
+    this.previewMirrorLine = new THREE.Line(mirrorGeo, mirrorMat);
+    this.previewMirrorLine.visible = false;
+    this.previewMirrorLine.frustumCulled = false;
+    this.scene.add(this.previewMirrorLine);
 
     // Resize handling
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -278,6 +296,7 @@ export class SceneManager {
       this.measureTool.updateLabelPosition(this.canvas);
       this.liveDim.updatePosition();
       this.reticle.updateLabelPosition();
+      this.pushPull.updateBadgePosition?.();
       this.renderer.render(this.scene, this.camera);
     }
 
@@ -286,20 +305,32 @@ export class SceneManager {
     }
   }
 
-  updateLiveStroke(points2D, plane) {
+  updateLiveStroke(points2D, plane, mirrorX = false) {
     if (!points2D || points2D.length < 2) {
       this.clearLiveStroke();
       return;
     }
     const count = Math.min(points2D.length, this.previewMaxPoints);
     const posAttr = this.previewLine.geometry.getAttribute('position');
+    const mirrorAttr = this.previewMirrorLine.geometry.getAttribute('position');
     for (let i = 0; i < count; i++) {
       const p = plane2DTo3D(points2D[i], plane);
       posAttr.setXYZ(i, p.x, p.y, p.z);
+      if (mirrorX) {
+        mirrorAttr.setXYZ(i, -p.x, p.y, p.z);
+      }
     }
     posAttr.needsUpdate = true;
     this.previewLine.geometry.setDrawRange(0, count);
     this.previewLine.visible = true;
+    if (mirrorX) {
+      mirrorAttr.needsUpdate = true;
+      this.previewMirrorLine.geometry.setDrawRange(0, count);
+      this.previewMirrorLine.visible = true;
+    } else {
+      this.previewMirrorLine.visible = false;
+      this.previewMirrorLine.geometry.setDrawRange(0, 0);
+    }
     this.requestRender();
   }
 
@@ -307,8 +338,12 @@ export class SceneManager {
     if (this.previewLine) {
       this.previewLine.visible = false;
       this.previewLine.geometry.setDrawRange(0, 0);
-      this.requestRender();
     }
+    if (this.previewMirrorLine) {
+      this.previewMirrorLine.visible = false;
+      this.previewMirrorLine.geometry.setDrawRange(0, 0);
+    }
+    this.requestRender();
   }
 
   syncSketches(sketchesMap, selectedIds, ghostMode = false) {
@@ -411,11 +446,15 @@ export class SceneManager {
     this.requestRender();
   }
 
-  syncPushPullHandle(sketchesMap, selectedIds) {
+  syncPushPullHandle(sketchesMap, solidsMap, selectedIds) {
     if (selectedIds.length === 1 && sketchesMap.has(selectedIds[0])) {
       const sk = sketchesMap.get(selectedIds[0]);
       this.pushPull.attachToSketch(sk.is3DPolyline ? null : sk);
       this.liveDim.attachToSketch(sk.is3DPolyline ? null : sk);
+    } else if (selectedIds.length === 1 && solidsMap?.has(selectedIds[0])) {
+      const so = solidsMap.get(selectedIds[0]);
+      this.liveDim.attachToSketch(null);
+      this.pushPull.attachToSolid(so);
     } else {
       this.pushPull.attachToSketch(null);
       this.liveDim.attachToSketch(null);
@@ -547,12 +586,47 @@ export class SceneManager {
     return outCanvas.toDataURL('image/png');
   }
 
+  showSlicePreview(partA, partB, smaller = 'A') {
+    this.clearSlicePreview();
+    const matA = new THREE.MeshStandardMaterial({
+      color: smaller === 'A' ? 0xf87171 : 0x38bdf8,
+      transparent: true,
+      opacity: smaller === 'A' ? 0.5 : 0.85,
+      roughness: 0.4,
+    });
+    const matB = new THREE.MeshStandardMaterial({
+      color: smaller === 'B' ? 0xf87171 : 0x38bdf8,
+      transparent: true,
+      opacity: smaller === 'B' ? 0.5 : 0.85,
+      roughness: 0.4,
+    });
+    const meshA = new THREE.Mesh(partA.clone(), matA);
+    const meshB = new THREE.Mesh(partB.clone(), matB);
+    this.slicePreviewGroup.add(meshA, meshB);
+    this.requestRender();
+  }
+
+  clearSlicePreview() {
+    while (this.slicePreviewGroup.children.length > 0) {
+      const child = this.slicePreviewGroup.children.pop();
+      child.geometry?.dispose();
+      child.material?.dispose();
+    }
+    this.requestRender();
+  }
+
   dispose() {
     cancelAnimationFrame(this.rafId);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.previewLine?.geometry?.dispose();
     this.previewLine?.material?.dispose();
+    this.previewMirrorLine?.geometry?.dispose();
+    this.previewMirrorLine?.material?.dispose();
+    this.pushPull?.dispose?.();
+    this.reticle?.dispose?.();
+    this.refImage?.clear?.();
+    this.clearSlicePreview();
     this.workplane?.dispose?.();
     Object.values(this.mirrorPlanes).forEach((m) => {
       m.geometry?.dispose();

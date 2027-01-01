@@ -128,6 +128,18 @@ export class UIController {
       this.app.lookAtActivePlane();
     });
 
+    // Quick live Mirror X toggle in top bar
+    document.getElementById('btn-quick-mirror-x')?.addEventListener('click', () => {
+      this.app.toggleMirrorAxis('x');
+    });
+
+    // Pen draw modes (Katı / Şerit / Tel)
+    document.querySelectorAll('[data-pen-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.app.setPenMode(btn.dataset.penMode);
+      });
+    });
+
     // 3D Snap & Auto-Chain toggles
     document.getElementById('btn-snap-toggle')?.addEventListener('click', () => {
       this.app.toggleSnapEnabled();
@@ -205,6 +217,44 @@ export class UIController {
       if (file) this.app.importMeshFromFile(file, 'mm');
       e.target.value = '';
     });
+
+    // Reference image trace controls
+    const refInput = document.getElementById('file-ref-image');
+    document.getElementById('btn-add-ref-image')?.addEventListener('click', () => refInput?.click());
+    document.getElementById('btn-pen-ref-image')?.addEventListener('click', () => refInput?.click());
+    refInput?.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (file) this.app.loadReferenceImageFile(file);
+      e.target.value = '';
+    });
+    document.getElementById('ref-opacity-slider')?.addEventListener('input', (e) => {
+      this.app.setReferenceImageOpacity(Number(e.target.value) / 100);
+    });
+    document.getElementById('btn-ref-calibrate')?.addEventListener('click', () => {
+      this.app.startReferenceCalibration();
+    });
+    document.getElementById('btn-ref-toggle-vis')?.addEventListener('click', (e) => {
+      const vis = this.app.toggleReferenceImageVisible();
+      e.currentTarget.textContent = vis ? 'Gizle' : 'Göster';
+    });
+    document.getElementById('btn-ref-remove')?.addEventListener('click', () => {
+      this.app.removeReferenceImage();
+    });
+    document.getElementById('btn-ref-cal-apply')?.addEventListener('click', () => {
+      const val = parseFloat(document.getElementById('ref-cal-mm')?.value);
+      if (Number.isFinite(val) && val > 0.1) {
+        this.app.applyReferenceCalibration(val);
+      }
+    });
+    document.getElementById('btn-ref-cal-cancel')?.addEventListener('click', () => {
+      this.app.cancelReferenceCalibration();
+    });
+
+    // Knife Slice resolution buttons
+    document.getElementById('btn-slice-drop-a')?.addEventListener('click', () => this.app.resolvePendingSlice('dropA'));
+    document.getElementById('btn-slice-drop-b')?.addEventListener('click', () => this.app.resolvePendingSlice('dropB'));
+    document.getElementById('btn-slice-keep-both')?.addEventListener('click', () => this.app.resolvePendingSlice('keepBoth'));
+    document.getElementById('btn-slice-cancel')?.addEventListener('click', () => this.app.resolvePendingSlice('cancel'));
 
     const stage = document.querySelector('.viewport-stage');
     const dropOverlay = document.getElementById('drop-overlay');
@@ -410,6 +460,11 @@ export class UIController {
     document.querySelectorAll('[data-mirror]').forEach((btn) => {
       btn.setAttribute('aria-pressed', String(Boolean(state.mirror[btn.dataset.mirror])));
     });
+    const quickMirrorBtn = document.getElementById('btn-quick-mirror-x');
+    if (quickMirrorBtn) quickMirrorBtn.setAttribute('aria-pressed', String(Boolean(state.mirror.x)));
+    document.querySelectorAll('[data-pen-mode]').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.penMode === (state.penMode || 'solid')));
+    });
     document.getElementById('mirror-merge-btn').setAttribute('aria-pressed', String(state.mirror.merge));
     document.getElementById('material-select').value = state.materialMode;
     document.getElementById('btn-finger-draw').setAttribute('aria-pressed', String(state.fingerDraw));
@@ -443,6 +498,10 @@ export class UIController {
     const sel = state.selectedIds || [];
     const hasSketch = sel.some((id) => state.sketches.has(id));
     const hasSolid = sel.some((id) => state.solids.has(id));
+    const penBar = document.getElementById('pen-mode-bar');
+    if (penBar) {
+      penBar.hidden = state.tool !== 'sketch' || hasSketch;
+    }
 
     if (hasSolid) {
       if (this.contextBar) this.contextBar.hidden = true;
@@ -628,6 +687,15 @@ export class UIController {
     seg.append(cleanBtn, rawBtn);
     this.inspectorContent.appendChild(seg);
 
+    // Optional 1-click geometric shape recognition (Snap Shape)
+    if (!sk.is3DPolyline) {
+      const snapShapeBtn = document.createElement('button');
+      snapShapeBtn.type = 'button';
+      snapShapeBtn.textContent = 'Snap Shape (Auto-Clean)';
+      snapShapeBtn.addEventListener('click', () => this.app.applySnapShapeToSketch(sk.id));
+      this.inspectorContent.appendChild(snapShapeBtn);
+    }
+
     // Snap Strength slider
     this.inspectorContent.appendChild(
       this.makeRangeRow('Snap Strength', sk.snapStrength, 0, 1, 0.05, (v) => {
@@ -747,6 +815,44 @@ export class UIController {
     });
     nameRow.append(lbl, inp);
     this.inspectorContent.appendChild(nameRow);
+
+    // Instant 3D parametric controls (Auto-Solid / Ribbon)
+    if (solid.meta?.sourceType === 'autoSolid') {
+      this.inspectorContent.appendChild(
+        this.makeNumberRow('Kalınlık (mm)', Number((solid.meta.height ?? 6).toFixed(1)), -200, 200, 0.5, (v) => {
+          this.app.updateAutoSolidHeight(solid, v);
+        })
+      );
+    } else if (solid.meta?.sourceType === 'ribbon') {
+      let curW = solid.meta.width ?? 4;
+      let curT = solid.meta.thickness ?? 4;
+      let curP = solid.meta.profile || 'rectangular';
+      this.inspectorContent.appendChild(
+        this.makeNumberRow('Genişlik (mm)', Number(curW.toFixed(1)), 0.6, 120, 0.5, (v) => {
+          curW = v;
+          this.app.updateRibbonDimensions(solid, curW, curT, curP);
+        })
+      );
+      this.inspectorContent.appendChild(
+        this.makeNumberRow('Kalınlık (mm)', Number(curT.toFixed(1)), 0.6, 120, 0.5, (v) => {
+          curT = v;
+          this.app.updateRibbonDimensions(solid, curW, curT, curP);
+        })
+      );
+      const profRow = document.createElement('div');
+      profRow.className = 'field-row';
+      const profLbl = document.createElement('label');
+      profLbl.textContent = 'Profil';
+      const profSel = document.createElement('select');
+      profSel.innerHTML = `<option value="rectangular">Dikdörtgen</option><option value="circular">Yuvarlak</option>`;
+      profSel.value = curP;
+      profSel.addEventListener('change', (e) => {
+        curP = e.target.value;
+        this.app.updateRibbonDimensions(solid, curW, curT, curP);
+      });
+      profRow.append(profLbl, profSel);
+      this.inspectorContent.appendChild(profRow);
+    }
 
     // Editable anchored W x H x D mm dimensions with Aspect Lock
     solid.geometry.computeBoundingBox();

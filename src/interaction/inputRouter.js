@@ -26,6 +26,8 @@ export class InputRouter {
     this.rawPoints2D = [];
     this.startSnapPoint = null;
     this.endSnapPoint = null;
+    this.strokeHostSolidId = null;
+    this.strokeMode = 'sketch';
     this.previewLine = null;
     this.activeTouches = new Set();
 
@@ -68,6 +70,12 @@ export class InputRouter {
     if (this.spaceDown || event.button === 1 || event.button === 2) return false;
     const state = this.cb.getState();
 
+    // Slice tool draws directly with left mouse, pen, or 1-finger touch
+    if (state.tool === 'slice') {
+      if (event.pointerType === 'touch') return this.activeTouches.size <= 1;
+      return event.button === 0 || event.pointerType === 'pen';
+    }
+
     // Stylus / Apple Pencil always draws immediately without mode switch
     if (event.pointerType === 'pen') {
       return true;
@@ -109,21 +117,22 @@ export class InputRouter {
       this.raycaster.setFromCamera(this.ndc, this.camera);
       const state = this.cb.getState();
 
-      // Check 3D Endpoint/Vertex/Midpoint snap BEFORE raycasting the plane/surface
-      const snapHit = state.snapEnabled
-        ? this.cb.findSnapPoint?.(event.clientX, event.clientY, event.pointerType)
-        : null;
-
-      this.startSnapPoint = null;
-      this.endSnapPoint = null;
-
-      if (snapHit) {
-        // Align active workplane depth offset so it passes precisely through the snapped 3D point
-        this.strokePlane = this.workplane.alignDepthToPoint(snapHit.point);
-        this.cb.onWorkplaneDepthAligned?.(this.workplane.depthOffset);
-        this.cb.onSurfaceLockChange?.(false);
+      // Knife Slice mode: draw straight or curved line on a camera-facing view plane
+      if (state.tool === 'slice') {
+        const camDir = new THREE.Vector3();
+        this.camera.getWorldDirection(camDir);
+        const normal = camDir.clone().negate().normalize();
+        const upRef = Math.abs(normal.dot(this.camera.up)) > 0.95
+          ? new THREE.Vector3(0, 0, -1)
+          : this.camera.up.clone().normalize();
+        const uAxis = new THREE.Vector3().crossVectors(upRef, normal).normalize();
+        const vAxis = new THREE.Vector3().crossVectors(normal, uAxis).normalize();
+        const origin = this.cb.getSliceTargetCenter?.() || this.controls.target.clone();
+        this.strokePlane = { origin, uAxis, vAxis, normal, label: 'SliceView' };
         this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
-        this.startSnapPoint = snapHit.point.clone();
+        this.strokeMode = 'slice';
+        const hitPt = new THREE.Vector3();
+        if (!this.raycaster.ray.intersectPlane(this.strokeThreePlane, hitPt)) return;
 
         this.drawing = true;
         this.drawingPointerType = event.pointerType;
@@ -131,13 +140,50 @@ export class InputRouter {
         this.controls.enabled = false;
         this.cb.onStrokeDrawingStateChange?.(true);
         this.cb.onGrazingAngleChange?.(false);
-        this.rawPoints2D = [this.workplane.projectPointTo2D(snapHit.point, this.strokePlane)];
+        this.rawPoints2D = [this.workplane.projectPointTo2D(hitPt, this.strokePlane)];
         this.canvas.setPointerCapture?.(event.pointerId);
-        this.cb.onStrokeStart?.(snapHit.point, this.strokePlane);
+        this.cb.onStrokeStart?.(hitPt, this.strokePlane);
         return;
       }
 
-      // Draw-on-Surface: if starting on an existing solid mesh, lock to its surface plane
+      this.strokeMode = 'sketch';
+      this.startSnapPoint = null;
+      this.endSnapPoint = null;
+      this.strokeHostSolidId = null;
+
+      // Magnetic Surface + Edge/Curve/Endpoint anchor
+      const anchor = state.snapEnabled
+        ? this.cb.findMagneticAnchor?.(event.clientX, event.clientY, event.pointerType, this.raycaster)
+        : null;
+
+      if (anchor) {
+        if (anchor.kind === 'surface' && anchor.faceNormal) {
+          this.strokePlane = this.workplane.lockToSurface(anchor.point, anchor.faceNormal);
+          this.strokeHostSolidId = anchor.solidId || null;
+          this.cb.onSurfaceLockChange?.(true);
+        } else {
+          // endpoint / vertex / midpoint / curve / edge -> keep Auto-Plane orientation, lock depth offset to point
+          this.strokePlane = this.workplane.alignDepthToPoint(anchor.point);
+          this.strokeHostSolidId = anchor.solidId || null;
+          this.cb.onWorkplaneDepthAligned?.(this.workplane.depthOffset);
+          this.cb.onSurfaceLockChange?.(false);
+        }
+        this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
+        this.startSnapPoint = anchor.point.clone();
+
+        this.drawing = true;
+        this.drawingPointerType = event.pointerType;
+        this.activePointerId = event.pointerId;
+        this.controls.enabled = false;
+        this.cb.onStrokeDrawingStateChange?.(true);
+        this.cb.onGrazingAngleChange?.(false);
+        this.rawPoints2D = [this.workplane.projectPointTo2D(anchor.point, this.strokePlane)];
+        this.canvas.setPointerCapture?.(event.pointerId);
+        this.cb.onStrokeStart?.(anchor.point, this.strokePlane);
+        return;
+      }
+
+      // Draw-on-Surface fallback when snap is off: if starting on an existing solid mesh, lock to its surface plane
       const solidMeshes = this.cb.getSolidMeshes();
       const hits = solidMeshes.length > 0 ? this.raycaster.intersectObjects(solidMeshes, false) : [];
       if (hits.length > 0 && hits[0].face) {
@@ -147,6 +193,7 @@ export class InputRouter {
           .transformDirection(hit.object.matrixWorld)
           .normalize();
         this.strokePlane = this.workplane.lockToSurface(hit.point, worldNormal);
+        this.strokeHostSolidId = hit.object.userData?.id || null;
         this.cb.onSurfaceLockChange?.(true);
       } else {
         this.workplane.clearSurfaceLock();
@@ -188,30 +235,27 @@ export class InputRouter {
 
     const state = this.cb.getState();
     const snapAllowed = state.snapEnabled && (state.tool === 'sketch' || event.pointerType === 'pen' || (event.pointerType === 'touch' && state.fingerDraw));
-    const snapHit = snapAllowed
-      ? this.cb.findSnapPoint?.(event.clientX, event.clientY, event.pointerType)
-      : null;
-    if (!snapAllowed) {
-      this.cb.clearSnapIndicator?.();
-    }
 
     if (!this.drawing) {
       if (snapAllowed) {
         this.raycaster.setFromCamera(this.ndc, this.camera);
-        if (snapHit) {
+        const anchor = this.cb.findMagneticAnchor?.(event.clientX, event.clientY, event.pointerType, this.raycaster);
+        if (anchor) {
           this.cb.onGrazingAngleChange?.(false);
-          this.cb.onHoverPoint?.(snapHit.point, this.workplane.getActivePlane().normal, false);
+          const normal = anchor.faceNormal || this.workplane.getActivePlane().normal;
+          this.cb.onHoverPoint?.(anchor.point, normal, { showRing: true, anchorKind: anchor.kind });
         } else {
           const plane = this.workplane.getActivePlane();
           const safeHit = intersectWorkplaneSafe(this.raycaster.ray, plane, { maxDistMm: 500 });
           this.cb.onGrazingAngleChange?.(safeHit.grazing);
           if (safeHit.point) {
-            this.cb.onHoverPoint?.(safeHit.point, plane.normal, true);
+            this.cb.onHoverPoint?.(safeHit.point, plane.normal, { showRing: true, anchorKind: 'plane' });
           } else {
             this.cb.onHoverLeave?.();
           }
         }
       } else {
+        this.cb.clearSnapIndicator?.();
         this.cb.onGrazingAngleChange?.(false);
         this.cb.onHoverLeave?.();
       }
@@ -219,6 +263,10 @@ export class InputRouter {
     }
 
     if (event.pointerId !== this.activePointerId) return;
+
+    const snapHit = snapAllowed
+      ? this.cb.findSnapPoint?.(event.clientX, event.clientY, event.pointerType)
+      : null;
 
     let hitPt = new THREE.Vector3();
     if (snapHit) {
@@ -258,21 +306,28 @@ export class InputRouter {
       const snapInfo = {
         startSnapPoint: this.startSnapPoint,
         endSnapPoint: this.endSnapPoint,
+        hostSolidId: this.strokeHostSolidId,
       };
       this.drawing = false;
       this.drawingPointerType = null;
       this.activePointerId = null;
       this.startSnapPoint = null;
       this.endSnapPoint = null;
+      this.strokeHostSolidId = null;
       this.controls.enabled = true;
       this.cb.onStrokeDrawingStateChange?.(false);
       this.cb.clearSnapIndicator?.();
       this.canvas.releasePointerCapture?.(event.pointerId);
       if (pts.length >= 2) {
-        this.cb.onStrokeEnd?.(pts, plane, snapInfo);
+        if (this.strokeMode === 'slice') {
+          this.cb.onSliceStrokeEnd?.(pts, plane);
+        } else {
+          this.cb.onStrokeEnd?.(pts, plane, snapInfo);
+        }
       } else {
         this.cb.onStrokeCancel?.();
       }
+      this.strokeMode = 'sketch';
       this.rawPoints2D = [];
       return;
     }

@@ -722,6 +722,130 @@ button svg {
   color: #fde68a;
 }
 
+.snap-indicator.snap-edge .snap-glyph,
+.snap-indicator.snap-curve .snap-glyph {
+  border-color: #34d399;
+  background: rgba(52, 211, 153, 0.25);
+  box-shadow: 0 0 10px rgba(52, 211, 153, 0.65);
+}
+
+.snap-indicator.snap-edge .snap-text,
+.snap-indicator.snap-curve .snap-text {
+  border-color: #34d399;
+  color: #a7f3d0;
+}
+
+.snap-indicator.snap-surface .snap-glyph {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.22);
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.6);
+}
+
+.snap-indicator.snap-surface .snap-text {
+  border-color: #f59e0b;
+  color: #fde68a;
+}
+
+.pen-mode-bar {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  background: rgba(17, 24, 39, 0.88);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  backdrop-filter: blur(10px);
+  box-shadow: var(--shadow);
+  z-index: 25;
+}
+
+.pen-mode-bar[hidden] {
+  display: none;
+}
+
+.pen-mode-bar .pill-btn {
+  min-block-size: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pushpull-badge {
+  border-color: #38bdf8;
+  background: rgba(12, 24, 42, 0.94);
+  color: #e0f2fe;
+}
+
+.pushpull-badge.is-cut {
+  border-color: #f87171;
+  background: rgba(69, 10, 10, 0.92);
+  color: #fecaca;
+}
+
+.slice-bar {
+  border-color: #f59e0b;
+}
+
+.ref-image-bar {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  max-width: calc(100vw - 24px);
+  padding: 5px 10px;
+  background: rgba(17, 24, 39, 0.9);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  backdrop-filter: blur(10px);
+  box-shadow: var(--shadow);
+  z-index: 26;
+}
+
+.ref-image-bar[hidden],
+.ref-cal-popover[hidden] {
+  display: none;
+}
+
+.ref-opacity-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ref-opacity-label input[type="range"] {
+  width: 72px;
+}
+
+.ref-cal-popover {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+}
+
+.ref-cal-popover input[type="number"] {
+  width: 64px;
+  min-block-size: 24px;
+  padding: 2px 5px;
+  background: #0d121c;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font-size: 11px;
+}
+
 .reticle-height-label {
   position: absolute;
   top: 0;

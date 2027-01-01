@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 
-import { autoCleanSketch, generatePointsFromParams } from '../src/sketch/autoClean.js';
+import { autoCleanSketch, smoothOrganicStroke, generatePointsFromParams } from '../src/sketch/autoClean.js';
 import { analyzeManifold } from '../src/geometry/manifold.js';
 import { createExtrudeGeometry } from '../src/geometry/extrude.js';
-import { createTubeGeometry } from '../src/geometry/tube.js';
+import { createTubeGeometry, createRibbonGeometry } from '../src/geometry/tube.js';
 import { createLoftGeometry } from '../src/geometry/loft.js';
 import { performBoolean } from '../src/geometry/boolean.js';
 import { createMirroredGeometry } from '../src/geometry/mirror.js';
@@ -25,6 +25,10 @@ import { tryAutoChainSketch, getSketchWorldPoints } from '../src/sketch/chain.js
 import { AppState, sanitizeSnapshot } from '../src/core/state.js';
 import { createAutosaveStore } from '../src/storage/autosave.js';
 import { createNumpadState, applyNumpadKey, commitNumpadValue } from '../src/ui/floatingNumpad.js';
+import { findClosestPointOnSegment3D } from '../src/interaction/sketchSnap.js';
+import { computeSolidPushPullAnchor } from '../src/interaction/pushPullGizmo.js';
+import { sliceSolidWithCurve } from '../src/modeling/sliceTool.js';
+import { computeCalibrationScaleFactor } from '../src/scene/referenceImage.js';
 
 const XZ_PLANE = {
   origin: new THREE.Vector3(0, 0, 0),
@@ -979,4 +983,178 @@ test('Geometry dispose is triggered cleanly when updating/removing geometries', 
   }
   map.clear();
   assert.equal(disposedCount, 2);
+});
+
+test('Auto-Solid organic stroke and watertight Ribbon (open/closed, rect/circular) stay manifold', () => {
+  // Hand-drawn organic closed blob (should stay freeform, auto-close, and extrude watertight)
+  const blobPts = [];
+  for (let i = 0; i < 20; i++) {
+    const a = (i / 20) * Math.PI * 1.92;
+    const r = 20 + Math.sin(a * 3) * 5;
+    blobPts.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
+  }
+  const organic = smoothOrganicStroke(blobPts, { autoClose: true });
+  assert.equal(organic.type, 'freeform');
+  assert.equal(organic.closed, true);
+
+  const solidGeo = createExtrudeGeometry(organic.cleanPoints, XZ_PLANE, { height: 6, bevel: 0 });
+  const aSolid = analyzeManifold(solidGeo);
+  assert.equal(aSolid.openEdges, 0, 'Auto-Solid must have 0 open edges');
+  assert.equal(aSolid.nonManifoldEdges, 0, 'Auto-Solid must have 0 non-manifold edges');
+  assert.ok(aSolid.volumeCm3 > 1, 'Auto-Solid must have positive volume');
+
+  // Open rectangular ribbon (e.g. handle / hook)
+  const openPath = [
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(20, 0, 0),
+    new THREE.Vector3(32, 0, -14),
+    new THREE.Vector3(25, 0, -28),
+  ];
+  const openRect = createRibbonGeometry(openPath, { width: 6, thickness: 4, profile: 'rectangular', closed: false, planeNormal: XZ_PLANE.normal });
+  const aOpenRect = analyzeManifold(openRect);
+  assert.equal(aOpenRect.openEdges, 0);
+  assert.equal(aOpenRect.nonManifoldEdges, 0);
+  assert.ok(aOpenRect.volumeCm3 > 0.5);
+
+  // Closed rectangular ribbon (e.g. glasses frame)
+  const loopPath = [];
+  for (let i = 0; i < 16; i++) {
+    const a = (i / 16) * Math.PI * 2;
+    loopPath.push(new THREE.Vector3(Math.cos(a) * 18, 0, Math.sin(a) * 14));
+  }
+  const closedRect = createRibbonGeometry(loopPath, { width: 4, thickness: 4, profile: 'rectangular', closed: true, planeNormal: XZ_PLANE.normal });
+  const aClosedRect = analyzeManifold(closedRect);
+  assert.equal(aClosedRect.openEdges, 0);
+  assert.equal(aClosedRect.nonManifoldEdges, 0);
+  assert.ok(aClosedRect.volumeCm3 > 0.5);
+
+  // Open circular/elliptical ribbon
+  const openCirc = createRibbonGeometry(openPath, { width: 5, thickness: 3, profile: 'circular', closed: false, planeNormal: XZ_PLANE.normal });
+  const aOpenCirc = analyzeManifold(openCirc);
+  assert.equal(aOpenCirc.openEdges, 0);
+  assert.equal(aOpenCirc.nonManifoldEdges, 0);
+  assert.ok(aOpenCirc.volumeCm3 > 0.3);
+});
+
+test('Magnetic anchor interior edge point aligns Auto-Plane depth offset exactly', () => {
+  const edgeA = new THREE.Vector3(35, 10, -20);
+  const edgeB = new THREE.Vector3(35, 10, 40);
+  const cursorWorld = new THREE.Vector3(36, 11, 12);
+  const closest = findClosestPointOnSegment3D(cursorWorld, edgeA, edgeB);
+  assert.ok(Math.abs(closest.x - 35) < 1e-4);
+  assert.ok(Math.abs(closest.y - 10) < 1e-4);
+  assert.ok(Math.abs(closest.z - 12) < 1e-4);
+
+  // Align YZ plane (normal +X) through interior edge point -> depthOffset === 35
+  const yzOffset = computeAlignedPlaneOffset(closest, PLANE_PRESETS.YZ.normal);
+  assert.ok(Math.abs(yzOffset - 35) < 1e-4);
+
+  // Align XY plane (normal +Z) through interior edge point -> depthOffset === 12
+  const xyOffset = computeAlignedPlaneOffset(closest, PLANE_PRESETS.XY.normal);
+  assert.ok(Math.abs(xyOffset - 12) < 1e-4);
+});
+
+test('Push/Pull solid thickness update and inward negative CSG cut stay watertight', () => {
+  const basePts = [
+    { x: -25, y: -20 },
+    { x: 25, y: -20 },
+    { x: 25, y: 20 },
+    { x: -25, y: 20 },
+  ];
+  const hostGeo = createExtrudeGeometry(basePts, XZ_PLANE, { height: 20, bevel: 0 });
+  const hostVol = analyzeManifold(hostGeo).volumeCm3;
+
+  // Auto-solid placed on top face of host (Y = 20)
+  const topPlane = {
+    origin: new THREE.Vector3(0, 20, 0),
+    uAxis: new THREE.Vector3(1, 0, 0),
+    vAxis: new THREE.Vector3(0, 0, -1),
+    normal: new THREE.Vector3(0, 1, 0),
+    label: 'Surface',
+  };
+  const bossPts = [
+    { x: -8, y: -8 },
+    { x: 8, y: -8 },
+    { x: 8, y: 8 },
+    { x: -8, y: 8 },
+  ];
+  const boss6 = createExtrudeGeometry(bossPts, topPlane, { height: 6, bevel: 0 });
+  const boss14 = createExtrudeGeometry(bossPts, topPlane, { height: 14, bevel: 0 });
+  assert.ok(analyzeManifold(boss14).volumeCm3 > analyzeManifold(boss6).volumeCm3 * 2.2);
+
+  // Verify anchor computation places gizmo arrow tip at Y = 20 + 6 = 26
+  const anchor = computeSolidPushPullAnchor({
+    meta: {
+      sourceType: 'autoSolid',
+      height: 6,
+      points2D: bossPts,
+      plane: {
+        origin: [0, 20, 0],
+        uAxis: [1, 0, 0],
+        vAxis: [0, 0, -1],
+        normal: [0, 1, 0],
+        label: 'Surface',
+      },
+    },
+  });
+  assert.ok(anchor && Math.abs(anchor.originWorld.y - 26) < 1e-4);
+
+  // Inward negative push (-12 mm) subtracts a watertight pocket from host
+  const cutterGeo = createExtrudeGeometry(bossPts, topPlane, { height: -12, bevel: 0 });
+  const cutResult = performBoolean(hostGeo, null, cutterGeo, null, 'subtract');
+  const aCut = analyzeManifold(cutResult);
+  assert.equal(aCut.openEdges, 0, 'CSG cut result must be watertight');
+  assert.equal(aCut.nonManifoldEdges, 0, 'CSG cut result must have 0 non-manifold edges');
+  assert.ok(aCut.volumeCm3 < hostVol - 2.5, 'Volume must decrease after subtracting pocket');
+});
+
+test('Side-View Knife Slice splits a 3D block along a curved line into 2 watertight halves', () => {
+  const boxPts = [
+    { x: -30, y: -20 },
+    { x: 30, y: -20 },
+    { x: 30, y: 20 },
+    { x: -30, y: 20 },
+  ];
+  const block = createExtrudeGeometry(boxPts, XZ_PLANE, { height: 30, bevel: 0 });
+  const origVol = analyzeManifold(block).volumeCm3;
+
+  // Side view plane (YZ) centered at (0, 15, 0)
+  const sidePlane = {
+    origin: new THREE.Vector3(0, 15, 0),
+    uAxis: new THREE.Vector3(0, 0, -1),
+    vAxis: new THREE.Vector3(0, 1, 0),
+    normal: new THREE.Vector3(1, 0, 0),
+  };
+
+  // Gently curved diagonal slice across the block
+  const curvePts = [];
+  for (let i = 0; i <= 8; i++) {
+    const t = i / 8;
+    const u = -30 + t * 60;
+    const v = -2 + Math.sin(t * Math.PI) * 6;
+    curvePts.push({ x: u, y: v });
+  }
+
+  const res = sliceSolidWithCurve(block, null, curvePts, sidePlane);
+  assert.equal(res.sliced, true, 'Curved slice should split the block');
+  assert.equal(res.analysisA.openEdges, 0, 'Part A must have 0 open edges');
+  assert.equal(res.analysisA.nonManifoldEdges, 0, 'Part A must have 0 non-manifold edges');
+  assert.equal(res.analysisB.openEdges, 0, 'Part B must have 0 open edges');
+  assert.equal(res.analysisB.nonManifoldEdges, 0, 'Part B must have 0 non-manifold edges');
+  assert.ok(res.analysisA.volumeCm3 > 1 && res.analysisB.volumeCm3 > 1);
+  const sumVol = res.analysisA.volumeCm3 + res.analysisB.volumeCm3;
+  assert.ok(Math.abs(sumVol - origVol) / origVol < 0.03, `Expected volume conservation, got ${sumVol} vs ${origVol}`);
+});
+
+test('2-point Reference Image calibration computes exact mm scale factor', () => {
+  const r1 = computeCalibrationScaleFactor({ x: 0, y: 0, z: 0 }, { x: 25, y: 0, z: 0 }, 50);
+  assert.equal(r1.valid, true);
+  assert.ok(Math.abs(r1.scaleFactor - 2.0) < 1e-6);
+
+  const rDiag = computeCalibrationScaleFactor({ x: 0, y: 0, z: 0 }, { x: 3, y: 4, z: 0 }, 25);
+  assert.equal(rDiag.valid, true);
+  assert.ok(Math.abs(rDiag.scaleFactor - 5.0) < 1e-6);
+
+  assert.equal(computeCalibrationScaleFactor({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }, 50).valid, false);
+  assert.equal(computeCalibrationScaleFactor({ x: 0, y: 0, z: 0 }, { x: 10, y: 0, z: 0 }, 0).valid, false);
 });

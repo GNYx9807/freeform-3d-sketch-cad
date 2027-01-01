@@ -57,6 +57,7 @@
           <button type="button" class="pill-btn" data-plane="XY" aria-pressed="false" title="Front plane (XY)">XY</button>
           <button type="button" class="pill-btn" data-plane="YZ" aria-pressed="false" title="Side plane (YZ)">YZ</button>
           <button type="button" class="pill-btn look-btn" id="btn-look-at-plane" title="Look perpendicular to active workplane (V)">Look (V)</button>
+          <button type="button" class="pill-btn axis-x" id="btn-quick-mirror-x" aria-pressed="false" title="Live Mirror X symmetry">Ayna</button>
           <span id="surface-lock-badge" class="surface-badge" hidden>Surface</span>
         </div>
 
@@ -68,6 +69,8 @@
               <hr class="menu-sep" />
               <button type="button" class="menu-item" id="btn-import-mesh" role="menuitem">Import (.STL / .OBJ)</button>
               <input type="file" id="file-import-mesh" accept=".stl,.obj" hidden />
+              <button type="button" class="menu-item" id="btn-add-ref-image" role="menuitem">Fotoğraf Ekle (Trace)</button>
+              <input type="file" id="file-ref-image" accept="image/*" hidden />
               <hr class="menu-sep" />
               <button type="button" class="menu-item" id="btn-export-3mf" role="menuitem">Export .3MF (3D Print)</button>
               <button type="button" class="menu-item" id="btn-export-stl" role="menuitem">Export .STL (Binary)</button>
@@ -166,6 +169,10 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 16L16 4l4 4L8 20z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 11l2 2m1-4l2 2m-8 3l2 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
               <span>Measure</span>
             </button>
+            <button type="button" class="tool-btn" data-tool="slice" aria-pressed="false" aria-label="Knife Slice (K)" title="Çok Açılı Kesim (K)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20L20 4M14 4l6 6M9 15l-3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Kes</span>
+            </button>
           </div>
 
           <span role="separator" aria-orientation="horizontal"></span>
@@ -182,6 +189,35 @@
 
         <div class="viewport-hud" aria-hidden="true">
           <span id="hud-plane">Plane: XZ</span>
+        </div>
+
+        <!-- Compact pen mode pill bar shown in Draw tool -->
+        <div id="pen-mode-bar" class="pen-mode-bar" role="group" aria-label="Pen draw mode">
+          <button type="button" class="pill-btn" data-pen-mode="solid" aria-pressed="true" title="Auto-Solid: closed shape becomes instant 3D solid">Katı</button>
+          <button type="button" class="pill-btn" data-pen-mode="ribbon" aria-pressed="false" title="Ribbon: open or closed 3D strip/frame">Şerit</button>
+          <button type="button" class="pill-btn" data-pen-mode="wire" aria-pressed="false" title="Classic wire sketch for Loft/Auto-Chain">Tel</button>
+          <button type="button" class="pill-btn" id="btn-pen-ref-image" title="Fotoğraf Ekle (Trace)">Foto</button>
+        </div>
+
+        <!-- Knife Slice action bar shown after a cut -->
+        <div id="slice-bar" class="context-bar slice-bar" role="toolbar" aria-label="Kesim seçenekleri" hidden>
+          <button type="button" class="ctx-btn danger" id="btn-slice-drop-a">Üstü/Sağı At</button>
+          <button type="button" class="ctx-btn danger" id="btn-slice-drop-b">Altı/Solu At</button>
+          <button type="button" class="ctx-btn primary-action" id="btn-slice-keep-both">İkisini de Tut</button>
+          <button type="button" class="ctx-btn" id="btn-slice-cancel">İptal</button>
+        </div>
+
+        <!-- Reference image trace bar shown only while a photo is loaded -->
+        <div id="ref-image-bar" class="ref-image-bar" role="toolbar" aria-label="Referans fotoğraf" hidden>
+          <label class="ref-opacity-label">Şeffaflık <input type="range" id="ref-opacity-slider" min="15" max="90" value="45" /></label>
+          <button type="button" class="xs-btn primary-action" id="btn-ref-calibrate">Ölçekle (2 Nokta)</button>
+          <button type="button" class="xs-btn" id="btn-ref-toggle-vis">Gizle</button>
+          <button type="button" class="xs-btn danger" id="btn-ref-remove">Kaldır</button>
+          <div id="ref-cal-popover" class="ref-cal-popover" hidden>
+            <input type="number" id="ref-cal-mm" value="50" min="0.5" max="2000" step="0.5" data-numpad="true" data-label="Gerçek Mesafe (mm)" aria-label="Gerçek Mesafe (mm)" />
+            <button type="button" class="xs-btn primary-action" id="btn-ref-cal-apply">Uygula</button>
+            <button type="button" class="xs-btn" id="btn-ref-cal-cancel">✕</button>
+          </div>
         </div>
 
         <!-- State B: Floating bottom action bar when a sketch is selected -->
@@ -314,6 +350,7 @@
         <div id="reticle-height-label" class="reticle-height-label" hidden></div>
         <div id="live-cursor-dim" class="live-cursor-dim" hidden></div>
         <div id="sketch-dim-badge" class="sketch-dim-badge" role="button" tabindex="0" hidden></div>
+        <div id="pushpull-dim-badge" class="sketch-dim-badge pushpull-badge" role="button" tabindex="0" hidden></div>
 
         <div id="measure-label" class="measure-label" hidden>
           <span id="measure-dist-text"></span>

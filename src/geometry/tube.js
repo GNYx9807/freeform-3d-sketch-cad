@@ -163,3 +163,136 @@ export function createTubeGeometry(points3D, options = {}) {
   ensureOutwardNormals(geo);
   return geo;
 }
+
+/**
+ * Builds a watertight 3D ribbon / frame strip along points3D with independent width & thickness.
+ * Open curves receive manifold end caps; closed curves stitch seamlessly into a closed loop.
+ */
+export function createRibbonGeometry(points3D, options = {}) {
+  const width = Math.max(0.6, options.width ?? 4);
+  const thickness = Math.max(0.6, options.thickness ?? 4);
+  const hw = width * 0.5;
+  const ht = thickness * 0.5;
+  const profile = options.profile === 'circular' ? 'circular' : 'rectangular';
+  const closed = Boolean(options.closed);
+  const radialSegments = profile === 'circular' ? Math.max(8, Math.round(options.radialSegments ?? 20)) : 4;
+
+  const path = cleanPath3D(points3D, closed);
+  const minPts = closed ? 3 : 2;
+  if (path.length < minPts) {
+    throw new Error(`Ribbon requires at least ${minPts} distinct points.`);
+  }
+
+  let normals;
+  let binormals;
+  if (options.planeNormal) {
+    const n = path.length;
+    const planeN = options.planeNormal instanceof THREE.Vector3
+      ? options.planeNormal.clone().normalize()
+      : new THREE.Vector3(options.planeNormal.x, options.planeNormal.y, options.planeNormal.z).normalize();
+
+    const bishop = buildBishopFrames(path, closed);
+    normals = new Array(n);
+    binormals = new Array(n);
+
+    for (let i = 0; i < n; i++) {
+      let t;
+      if (closed) {
+        t = new THREE.Vector3().subVectors(path[(i + 1) % n], path[(i - 1 + n) % n]);
+      } else if (i === 0) {
+        t = new THREE.Vector3().subVectors(path[1], path[0]);
+      } else if (i === n - 1) {
+        t = new THREE.Vector3().subVectors(path[n - 1], path[n - 2]);
+      } else {
+        t = new THREE.Vector3().subVectors(path[i + 1], path[i - 1]);
+      }
+      if (t.lengthSq() < 1e-10) {
+        normals[i] = bishop.normals[i];
+        binormals[i] = bishop.binormals[i];
+        continue;
+      }
+      t.normalize();
+      const side = new THREE.Vector3().crossVectors(t, planeN);
+      if (side.lengthSq() < 1e-6) {
+        normals[i] = bishop.normals[i];
+        binormals[i] = bishop.binormals[i];
+      } else {
+        normals[i] = side.normalize();
+        binormals[i] = new THREE.Vector3().crossVectors(normals[i], t).normalize();
+      }
+    }
+  } else {
+    const frames = buildBishopFrames(path, closed);
+    normals = frames.normals;
+    binormals = frames.binormals;
+  }
+
+  const ringShape = [];
+  if (profile === 'rectangular') {
+    ringShape.push([hw, ht], [-hw, ht], [-hw, -ht], [hw, -ht]);
+  } else {
+    for (let s = 0; s < radialSegments; s++) {
+      const a = (s / radialSegments) * Math.PI * 2;
+      ringShape.push([Math.cos(a) * hw, Math.sin(a) * ht]);
+    }
+  }
+
+  const positions = [];
+  const indices = [];
+  const n = path.length;
+
+  for (let i = 0; i < n; i++) {
+    const p = path[i];
+    const N = normals[i];
+    const B = binormals[i];
+    for (let s = 0; s < radialSegments; s++) {
+      const [u, v] = ringShape[s];
+      positions.push(
+        p.x + N.x * u + B.x * v,
+        p.y + N.y * u + B.y * v,
+        p.z + N.z * u + B.z * v
+      );
+    }
+  }
+
+  const segCount = closed ? n : n - 1;
+  for (let i = 0; i < segCount; i++) {
+    const nextI = (i + 1) % n;
+    const baseA = i * radialSegments;
+    const baseB = nextI * radialSegments;
+    for (let s = 0; s < radialSegments; s++) {
+      const nextS = (s + 1) % radialSegments;
+      const a0 = baseA + s;
+      const a1 = baseA + nextS;
+      const b0 = baseB + s;
+      const b1 = baseB + nextS;
+      indices.push(a0, a1, b1);
+      indices.push(a0, b1, b0);
+    }
+  }
+
+  if (!closed) {
+    const startCenterIdx = positions.length / 3;
+    positions.push(path[0].x, path[0].y, path[0].z);
+    for (let s = 0; s < radialSegments; s++) {
+      const nextS = (s + 1) % radialSegments;
+      indices.push(startCenterIdx, nextS, s);
+    }
+
+    const endCenterIdx = positions.length / 3;
+    const lastBase = (n - 1) * radialSegments;
+    const lastPt = path[n - 1];
+    positions.push(lastPt.x, lastPt.y, lastPt.z);
+    for (let s = 0; s < radialSegments; s++) {
+      const nextS = (s + 1) % radialSegments;
+      indices.push(endCenterIdx, lastBase + s, lastBase + nextS);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  ensureUVAttribute(geo);
+  ensureOutwardNormals(geo);
+  return geo;
+}
