@@ -114,7 +114,8 @@ class SketchCADApp {
       },
     });
 
-    this.inputRouter = new InputRouter(canvas, this.sceneMgr.camera, this.sceneMgr.controls, this.sceneMgr.workplane, {
+    const liveCanvas = this.sceneMgr.canvas;
+    this.inputRouter = new InputRouter(liveCanvas, this.sceneMgr.camera, this.sceneMgr.controls, this.sceneMgr.workplane, {
       getState: () => this.state,
       getSolidMeshes: () => this.sceneMgr.getVisibleSolidMeshes(),
       onHandlePointerDown: (ndc) => {
@@ -135,7 +136,7 @@ class SketchCADApp {
           clientY,
           pointerType,
           this.sceneMgr.camera,
-          canvas,
+          liveCanvas,
           this.state.sketches
         ),
       findMagneticAnchor: (clientX, clientY, pointerType, raycaster) =>
@@ -144,7 +145,7 @@ class SketchCADApp {
           clientY,
           pointerType,
           this.sceneMgr.camera,
-          canvas,
+          liveCanvas,
           this.state.sketches,
           this.sceneMgr.getVisibleSolidMeshes(),
           raycaster
@@ -169,9 +170,12 @@ class SketchCADApp {
         const banner = document.getElementById('grazing-banner');
         if (banner) banner.hidden = !isGrazing;
       },
-      onWorkplaneDepthAligned: (offsetMm) => {
+      onWorkplaneDepthAligned: (offsetMm, notify = false) => {
         this.state.depthOffset = offsetMm;
         this.ui.syncHeader(this.state, this.sceneMgr.workplane.getActivePlane().label, false);
+        if (notify) {
+          this.ui.showToast(`Depth aligned to edge (${offsetMm.toFixed(1)} mm)`, 2200);
+        }
       },
       onStrokeStart: (hitPt, plane) => {
         if (this.liveBoolSession) this.commitLiveBooleanSession();
@@ -653,6 +657,8 @@ class SketchCADApp {
     const pose = this.sceneMgr.alignCameraToViewCubeFace(face, 250);
     if (pose.planeMode) {
       this.state.planeMode = pose.planeMode;
+      this.state.depthOffset = 0;
+      this.sceneMgr.workplane.setDepthOffset(0);
       this.sceneMgr.workplane.setMode(pose.planeMode);
       document.querySelectorAll('[data-plane]').forEach((b) => {
         b.setAttribute('aria-pressed', String(b.dataset.plane === pose.planeMode));

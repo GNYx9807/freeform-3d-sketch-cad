@@ -40,6 +40,10 @@ All generated solids maintain millimeter scale and outward-facing watertight top
 - **Export & Save:** Binary **`.STL`**, multi-part **`.3MF`** (zero-dependency ZIP/XML, Z-up, Bambu Studio / PrusaSlicer compatible), **`.GLB`**, and **`.json`** project save/load with 30-step Undo/Redo.
 - **IndexedDB Autosave & Session Recovery:** Silently saves your workspace (`~800 ms` debounce + immediate flush on tab hide / `pagehide` + `navigator.storage.persist()`), automatically restores the last session on reload (`"Previous session restored"` banner with one-click reset), and supports portable **`Save / Open Project (.f3d.json)`**.
 - **Tablet Floating Numpad:** Compact glassmorphism numeric keypad (`inputmode="none"`) for all mm inputs on touch/pen devices so the OS keyboard never covers the 3D viewport.
+- **v2.5.5 Camera-Nearest Snap Priority, Smart Side-View Depth Alignment & Safe WebGL Reload:**
+  - **Camera-Nearest Snap Priority:** Side views (`RIGHT` / `LEFT`) always prioritize front-facing edges/corners over overlapping back-side geometry and reject occluded targets behind hit surfaces.
+  - **Smart Side-View Depth Alignment:** Snapping to an edge `> 5 mm` away from a flat ViewCube plane shifts only the plane depth offset to match that edge (e.g. attaching glasses temples cleanly at `x = ±55 mm`), while preserving Same-Plane Depth Lock for same-plane bridges (`<= 5 mm`).
+  - **Safe WebGL Reload:** Removes artificial `forceContextLoss()` on page unload and retries lightweight WebGL fallback on a freshly replaced `<canvas>`.
 - **v2.5.4 Forgiving Hold-to-Snap Circles, Same-Plane Depth Lock & Hollow Ribbon Primitives:**
   - **Forgiving Tablet Hold-to-Snap:** `10 px` stylus tremor tolerance (`380 ms`) and forgiving circle recognition (up to `35%` open gap & `1.45` aspect ratio) across `Solid`, `Ribbon`, and `Cut` modes.
   - **Same-Plane Depth Lock & Centered Ribbons:** Flat ViewCube / locked planes hold their exact depth when snapping to existing solids (projecting snapped points onto the active plane) and seat open ribbon bridges `1 mm` into target bodies for gap-free 3D prints.

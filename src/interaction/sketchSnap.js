@@ -3,6 +3,38 @@ import { getSketchWorldPoints } from '../sketch/chain.js';
 
 const PRIORITY = { corner: 5, endpoint: 4, vertex: 3, midpoint: 3, edge: 2, curve: 1, surface: 0 };
 
+/**
+ * Pure comparator: picks the best snap candidate within screen threshold.
+ * Camera-nearest 3D depth is the primary factor whenever candidates differ by > 4 mm
+ * (preventing side-view jumps to hidden back corners); at equal depth, priority & 2D distance win.
+ */
+export function pickBestSnapCandidate(candidates, frontSurfaceDist = Infinity) {
+  if (!candidates || candidates.length === 0) return null;
+  let best = null;
+  for (const cand of candidates) {
+    // Reject hidden back-side candidates behind a hit front surface
+    if (Number.isFinite(frontSurfaceDist) && Number.isFinite(cand.cameraDist) && cand.cameraDist > frontSurfaceDist + 6.0) {
+      continue;
+    }
+    if (!best) {
+      best = cand;
+      continue;
+    }
+    const camDiff = (cand.cameraDist ?? 0) - (best.cameraDist ?? 0);
+    if (Math.abs(camDiff) > 4.0) {
+      // Significantly closer to camera always wins
+      if (camDiff < 0) best = cand;
+      continue;
+    }
+    const prioA = PRIORITY[cand.kind] ?? 0;
+    const prioB = PRIORITY[best.kind] ?? 0;
+    if (prioA > prioB || (prioA === prioB && (cand.distPx ?? 0) < (best.distPx ?? 0))) {
+      best = cand;
+    }
+  }
+  return best;
+}
+
 const featureEdgeCache = new WeakMap();
 
 function quantKey(v) {
@@ -287,29 +319,37 @@ export class SketchSnapManager {
       };
     };
 
-    // Sticky lock: if already snapped to a high-priority point (corner/endpoint/midpoint), hold until > stickyPx
+    // First, raycast visible solids to determine the front-most surface depth at cursor
+    // so hidden back-side corners/edges behind the front face are never chosen!
+    let frontHit = null;
+    let frontSurfaceDist = Infinity;
+    if (raycaster && Array.isArray(solidMeshes) && solidMeshes.length > 0) {
+      const ndc = new THREE.Vector2(
+        (lx / Math.max(1, rect.width)) * 2 - 1,
+        -(ly / Math.max(1, rect.height)) * 2 + 1
+      );
+      raycaster.setFromCamera(ndc, camera);
+      const hits = raycaster.intersectObjects(solidMeshes, false);
+      if (hits.length > 0 && hits[0].face) {
+        frontHit = hits[0];
+        frontSurfaceDist = frontHit.distance;
+      }
+    }
+
+    // Sticky lock: hold high-priority point until > stickyPx, unless occluded by a much closer front face
     if (this.currentSnap && ['corner', 'endpoint', 'midpoint'].includes(this.currentSnap.kind)) {
+      const curCamDist = camera.position.distanceTo(this.currentSnap.point);
+      const notOccluded = curCamDist <= frontSurfaceDist + 6.0;
       const sc = projectToScreen(this.currentSnap.point);
-      if (sc && Math.hypot(sc.x - lx, sc.y - ly) <= stickyPx) {
-        const held = { ...this.currentSnap, screenX: sc.x, screenY: sc.y };
+      if (notOccluded && sc && Math.hypot(sc.x - lx, sc.y - ly) <= stickyPx) {
+        const held = { ...this.currentSnap, cameraDist: curCamDist, screenX: sc.x, screenY: sc.y };
         this.currentSnap = held;
         this.renderIndicator(held);
         return held;
       }
     }
 
-    let best = null;
-    let bestPrio = -1;
-    let bestDist = thresholdPx;
-
-    const consider = (cand) => {
-      const prio = PRIORITY[cand.kind] ?? 0;
-      if (prio > bestPrio || (prio === bestPrio && cand.distPx < bestDist)) {
-        bestPrio = prio;
-        bestDist = cand.distPx;
-        best = cand;
-      }
-    };
+    const candidates = [];
 
     // 1. Cached True Feature Corners, Midpoints & Outer Edges of visible solids
     if (Array.isArray(solidMeshes) && solidMeshes.length > 0) {
@@ -319,17 +359,17 @@ export class SketchSnapManager {
         const feat = getCachedFeatureEdges(mesh.geometry, 15);
         const solidId = mesh.userData?.id || null;
 
-        // Corners (Priority 5)
         for (const cLocal of feat.corners) {
           this._tmpA.copy(cLocal).applyMatrix4(mesh.matrixWorld);
           const sc = projectToScreen(this._tmpA);
           if (!sc) continue;
           const d = Math.hypot(sc.x - lx, sc.y - ly);
           if (d <= thresholdPx) {
-            consider({
+            candidates.push({
               point: this._tmpA.clone(),
               kind: 'corner',
               solidId,
+              cameraDist: camera.position.distanceTo(this._tmpA),
               screenX: sc.x,
               screenY: sc.y,
               distPx: d,
@@ -337,17 +377,17 @@ export class SketchSnapManager {
           }
         }
 
-        // Feature-Edge Midpoints (Priority 3)
         for (const mLocal of feat.midpoints) {
           this._tmpA.copy(mLocal).applyMatrix4(mesh.matrixWorld);
           const sc = projectToScreen(this._tmpA);
           if (!sc) continue;
           const d = Math.hypot(sc.x - lx, sc.y - ly);
           if (d <= thresholdPx) {
-            consider({
+            candidates.push({
               point: this._tmpA.clone(),
               kind: 'midpoint',
               solidId,
+              cameraDist: camera.position.distanceTo(this._tmpA),
               screenX: sc.x,
               screenY: sc.y,
               distPx: d,
@@ -355,7 +395,6 @@ export class SketchSnapManager {
           }
         }
 
-        // True Outer Feature Edges (Priority 2 — flat-face diagonals completely excluded!)
         for (const [aLocal, bLocal] of feat.edges) {
           this._tmpA.copy(aLocal).applyMatrix4(mesh.matrixWorld);
           this._tmpB.copy(bLocal).applyMatrix4(mesh.matrixWorld);
@@ -366,11 +405,12 @@ export class SketchSnapManager {
           if (hit2.dist <= thresholdPx) {
             const worldPt = new THREE.Vector3().lerpVectors(this._tmpA, this._tmpB, hit2.t);
             const sc = projectToScreen(worldPt);
-            consider({
+            candidates.push({
               point: worldPt,
               kind: 'edge',
               solidId,
               edgeSegment: [this._tmpA.clone(), this._tmpB.clone()],
+              cameraDist: camera.position.distanceTo(worldPt),
               screenX: sc ? sc.x : lx,
               screenY: sc ? sc.y : ly,
               distPx: hit2.dist,
@@ -387,10 +427,11 @@ export class SketchSnapManager {
       if (!sc) continue;
       const d = Math.hypot(sc.x - lx, sc.y - ly);
       if (d <= thresholdPx) {
-        consider({
+        candidates.push({
           point: c.point.clone(),
           kind: c.kind,
           sketchId: c.sketchId,
+          cameraDist: camera.position.distanceTo(c.point),
           screenX: sc.x,
           screenY: sc.y,
           distPx: d,
@@ -398,68 +439,61 @@ export class SketchSnapManager {
       }
     }
 
-    // 3. Sketch interior curve segments (Priority 1)
-    if (bestPrio < PRIORITY.curve) {
-      const iter = sketchesMap instanceof Map ? sketchesMap.values() : sketchesMap;
-      for (const sk of iter) {
-        if (!sk || !sk.visible) continue;
-        const pts = getSketchWorldPoints(sk);
-        const n = pts.length;
-        if (n < 2) continue;
-        const segCount = sk.closed ? n : n - 1;
-        for (let i = 0; i < segCount; i++) {
-          const a = pts[i];
-          const b = pts[(i + 1) % n];
-          const sa = projectToScreen(a);
-          const sb = projectToScreen(b);
-          if (!sa || !sb) continue;
-          const hit2 = findClosestPointOnSegment2D(lx, ly, sa.x, sa.y, sb.x, sb.y);
-          if (hit2.dist <= thresholdPx) {
-            const worldPt = new THREE.Vector3().lerpVectors(a, b, hit2.t);
-            const sc = projectToScreen(worldPt);
-            consider({
-              point: worldPt,
-              kind: 'curve',
-              sketchId: sk.id,
-              screenX: sc ? sc.x : lx,
-              screenY: sc ? sc.y : ly,
-              distPx: hit2.dist,
-            });
-          }
+    // 3. Sketch interior curve segments
+    const iter = sketchesMap instanceof Map ? sketchesMap.values() : sketchesMap;
+    for (const sk of iter) {
+      if (!sk || !sk.visible) continue;
+      const pts = getSketchWorldPoints(sk);
+      const n = pts.length;
+      if (n < 2) continue;
+      const segCount = sk.closed ? n : n - 1;
+      for (let i = 0; i < segCount; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % n];
+        const sa = projectToScreen(a);
+        const sb = projectToScreen(b);
+        if (!sa || !sb) continue;
+        const hit2 = findClosestPointOnSegment2D(lx, ly, sa.x, sa.y, sb.x, sb.y);
+        if (hit2.dist <= thresholdPx) {
+          const worldPt = new THREE.Vector3().lerpVectors(a, b, hit2.t);
+          const sc = projectToScreen(worldPt);
+          candidates.push({
+            point: worldPt,
+            kind: 'curve',
+            sketchId: sk.id,
+            cameraDist: camera.position.distanceTo(worldPt),
+            screenX: sc ? sc.x : lx,
+            screenY: sc ? sc.y : ly,
+            distPx: hit2.dist,
+          });
         }
       }
     }
 
-    // 4. Solid surface hit (Priority 0 — also enriches corner/edge with faceNormal if ray hits solid)
-    if (raycaster && Array.isArray(solidMeshes) && solidMeshes.length > 0) {
-      const ndc = new THREE.Vector2(
-        (lx / Math.max(1, rect.width)) * 2 - 1,
-        -(ly / Math.max(1, rect.height)) * 2 + 1
-      );
-      raycaster.setFromCamera(ndc, camera);
-      const hits = raycaster.intersectObjects(solidMeshes, false);
-      if (hits.length > 0 && hits[0].face) {
-        const hit = hits[0];
-        const worldNormal = hit.face.normal
-          .clone()
-          .transformDirection(hit.object.matrixWorld)
-          .normalize();
-        const solidId = hit.object.userData?.id || null;
+    // 4. Front solid surface hit
+    let frontNormal = null;
+    let frontSolidId = null;
+    if (frontHit && frontHit.face) {
+      frontNormal = frontHit.face.normal
+        .clone()
+        .transformDirection(frontHit.object.matrixWorld)
+        .normalize();
+      frontSolidId = frontHit.object.userData?.id || null;
+      candidates.push({
+        point: frontHit.point.clone(),
+        kind: 'surface',
+        solidId: frontSolidId,
+        faceNormal: frontNormal,
+        cameraDist: frontSurfaceDist,
+        screenX: lx,
+        screenY: ly,
+        distPx: 0,
+      });
+    }
 
-        if (!best) {
-          best = {
-            point: hit.point.clone(),
-            kind: 'surface',
-            solidId,
-            faceNormal: worldNormal,
-            screenX: lx,
-            screenY: ly,
-            distPx: 0,
-          };
-        } else if (best.solidId === solidId && !best.faceNormal) {
-          best.faceNormal = worldNormal;
-        }
-      }
+    const best = pickBestSnapCandidate(candidates, frontSurfaceDist);
+    if (best && frontNormal && best.solidId === frontSolidId && !best.faceNormal) {
+      best.faceNormal = frontNormal;
     }
 
     this.currentSnap = best;

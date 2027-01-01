@@ -15,20 +15,28 @@ import { getSketchWorldPoints } from '../sketch/chain.js';
 
 function createResilientWebGLRenderer(canvas) {
   try {
-    return new THREE.WebGLRenderer({
+    const renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
       powerPreference: 'default',
       preserveDrawingBuffer: false,
     });
+    return { renderer, canvas };
   } catch (primaryErr) {
     try {
-      return new THREE.WebGLRenderer({
-        canvas,
+      // Retry lightweight profile on a freshly created <canvas> so tainted context state never blocks recovery
+      let freshCanvas = canvas;
+      if (canvas && canvas.parentNode && typeof canvas.cloneNode === 'function') {
+        freshCanvas = canvas.cloneNode(false);
+        canvas.parentNode.replaceChild(freshCanvas, canvas);
+      }
+      const renderer = new THREE.WebGLRenderer({
+        canvas: freshCanvas,
         antialias: false,
         failIfMajorPerformanceCaveat: false,
         preserveDrawingBuffer: false,
       });
+      return { renderer, canvas: freshCanvas };
     } catch {
       const err = new Error(
         'Your browser could not allocate a WebGL 3D context (often caused by too many open 3D tabs or a recent GPU reset). Close extra tabs and restart your browser — your drawing is safely saved.'
@@ -50,17 +58,20 @@ export class SceneManager {
     this.camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.5, 5000);
     this.camera.position.set(115, 95, 130);
 
-    this.renderer = createResilientWebGLRenderer(canvas);
+    const webgl = createResilientWebGLRenderer(canvas);
+    this.renderer = webgl.renderer;
+    this.canvas = webgl.canvas;
+    canvas = this.canvas;
     const isCoarse = Boolean(window.matchMedia?.('(pointer: coarse)').matches);
     const maxPixelRatio = isCoarse ? 1.5 : 2;
     this.renderer.setPixelRatio(Math.max(1, Math.min(window.devicePixelRatio || 1, maxPixelRatio)));
     this.renderer.setSize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight, false);
 
-    // Release GPU context cleanly on reload/close to prevent WebGL context exhaustion across tabs
+    // Cleanly dispose GPU resources on reload/close WITHOUT artificial forceContextLoss()
+    // (mobile/tablet browsers may treat repeated forceContextLoss as a GPU crash and block WebGL)
     this.handleUnload = () => {
       try {
         this.renderer.dispose();
-        this.renderer.forceContextLoss?.();
       } catch {}
     };
     window.addEventListener('pagehide', this.handleUnload);

@@ -20,12 +20,12 @@ import { parseSTLBuffer, parseOBJText } from '../src/geometry/importMesh.js';
 import { resizeSketchToDimension, resizeSolidAnchored, scaleSolidToMeasuredDistance } from '../src/geometry/dimensions.js';
 import { createLinearArray, createCircularArray } from '../src/geometry/array.js';
 import { createFastenerCutterGeometry, getFastenerDimensions, orientGeometryToSurface } from '../src/geometry/fasteners.js';
-import { computeAlignedPlaneOffset, projectWorldPointOntoPlane, pickAutoPlaneWithHysteresis, computeLookAtPlaneCameraPose, intersectWorkplaneSafe, PLANE_PRESETS } from '../src/interaction/workplane.js';
+import { computeAlignedPlaneOffset, projectWorldPointOntoPlane, resolveDepthAlignmentForSnap, pickAutoPlaneWithHysteresis, computeLookAtPlaneCameraPose, intersectWorkplaneSafe, PLANE_PRESETS } from '../src/interaction/workplane.js';
 import { tryAutoChainSketch, getSketchWorldPoints } from '../src/sketch/chain.js';
 import { AppState, sanitizeSnapshot } from '../src/core/state.js';
 import { createAutosaveStore } from '../src/storage/autosave.js';
 import { createNumpadState, applyNumpadKey, commitNumpadValue } from '../src/ui/floatingNumpad.js';
-import { findClosestPointOnSegment3D, extractFeatureEdges } from '../src/interaction/sketchSnap.js';
+import { findClosestPointOnSegment3D, extractFeatureEdges, pickBestSnapCandidate } from '../src/interaction/sketchSnap.js';
 import { computeSolidPushPullAnchor } from '../src/interaction/pushPullGizmo.js';
 import { sliceSolidWithCurve } from '../src/modeling/sliceTool.js';
 import { computeCalibrationScaleFactor } from '../src/scene/referenceImage.js';
@@ -1713,4 +1713,121 @@ test('Ribbon mode with Circle and Rect produces watertight hollow rings and rect
   // Solid box volume would be 40*30*4 = 4.8 cm^3; hollow 4mm frame is ~2.24 cm^3
   assert.ok(aFrame.volumeCm3 > 1.2 && aFrame.volumeCm3 < 3.5, `Expected hollow frame volume, got ${aFrame.volumeCm3}`);
   frame.dispose();
+});
+
+test('Camera-Nearest Snap Priority picks front rim over overlapping back rim and rejects occluded candidates', () => {
+  // Simulates RIGHT side view looking from +X toward -X:
+  // Front right rim corner at x=+50 (cameraDist=100), overlapping back left rim corner at x=-50 (cameraDist=200)
+  const frontCorner = {
+    worldPoint: new THREE.Vector3(50, 10, 0),
+    type: 'corner',
+    priority: 1,
+    screenDist: 5.5,
+    cameraDist: 100,
+    solidId: 'right-ring',
+  };
+  const backCorner = {
+    worldPoint: new THREE.Vector3(-50, 10, 0),
+    type: 'corner',
+    priority: 1,
+    screenDist: 2.0, // slightly closer in 2D screen space, but 100 mm further back!
+    cameraDist: 200,
+    solidId: 'left-ring',
+  };
+
+  const picked = pickBestSnapCandidate([backCorner, frontCorner], Infinity);
+  assert.equal(picked.solidId, 'right-ring', 'Camera-nearest front rim must win over overlapping back rim');
+  assert.equal(picked.worldPoint.x, 50);
+
+  // When a front surface is hit at distance 100, a back candidate at 200 must be rejected as occluded
+  const onlyBackOccluded = pickBestSnapCandidate([backCorner], 100);
+  assert.equal(onlyBackOccluded, null, 'Occluded back-side candidate behind front surface must be rejected');
+});
+
+test('Smart Side-View Depth Alignment shifts plane offset when perpDist > 5 mm and keeps lock when <= 5 mm', () => {
+  // Case 1: RIGHT view (YZ plane at x=0) snapping to right glasses rim at x=+55 mm
+  const yzPlane = {
+    origin: new THREE.Vector3(0, 0, 0),
+    uAxis: PLANE_PRESETS.YZ.uAxis.clone(),
+    vAxis: PLANE_PRESETS.YZ.vAxis.clone(),
+    normal: PLANE_PRESETS.YZ.normal.clone(),
+  };
+  const rightRimEdge = new THREE.Vector3(55, 10, 0);
+  const sideAlign = resolveDepthAlignmentForSnap(rightRimEdge, yzPlane, 5.0);
+  assert.equal(sideAlign.shifted, true, 'Side view snapping to x=+55 rim must shift depth offset');
+  assert.ok(Math.abs(sideAlign.offsetMm - 55) < 1e-4, `Expected offsetMm=55, got ${sideAlign.offsetMm}`);
+  assert.ok(Math.abs(sideAlign.pointOnPlane.x - 55) < 1e-4);
+
+  // Case 2: FRONT view (XY plane at z=0) snapping to +2 mm front face of a 4 mm ribbon for a bridge
+  const xyPlane = {
+    origin: new THREE.Vector3(0, 0, 0),
+    uAxis: PLANE_PRESETS.XY.uAxis.clone(),
+    vAxis: PLANE_PRESETS.XY.vAxis.clone(),
+    normal: PLANE_PRESETS.XY.normal.clone(),
+  };
+  const frontFaceSnap = new THREE.Vector3(18, 5, 2.0);
+  const frontAlign = resolveDepthAlignmentForSnap(frontFaceSnap, xyPlane, 5.0);
+  assert.equal(frontAlign.shifted, false, 'FRONT bridge snapping to +2 mm face must preserve Same-Plane Depth Lock');
+  assert.ok(Math.abs(frontAlign.pointOnPlane.z) < 1e-5, `Expected bridge start at z=0, got ${frontAlign.pointOnPlane.z}`);
+});
+
+test('Glasses Temple Attachment E2E: FRONT frame + RIGHT temple (+55) + LEFT temple (-55) stay aligned and watertight', () => {
+  // 1. FRONT frame rings at x=-35 and x=+35 (outer edges at x=-55 and x=+55), centered at z=0
+  const leftCircle = buildCirclePoints2D({ x: -35, y: 15 }, { x: -55, y: 15 }, 48);
+  const rightCircle = buildCirclePoints2D({ x: 35, y: 15 }, { x: 55, y: 15 }, 48);
+  const leftRing = createRibbonGeometry(
+    leftCircle.points.map((p) => new THREE.Vector3(p.x, p.y, 0)),
+    { width: 4, thickness: 4, profile: 'rectangular', closed: true, planeNormal: PLANE_PRESETS.XY.normal }
+  );
+  const rightRing = createRibbonGeometry(
+    rightCircle.points.map((p) => new THREE.Vector3(p.x, p.y, 0)),
+    { width: 4, thickness: 4, profile: 'rectangular', closed: true, planeNormal: PLANE_PRESETS.XY.normal }
+  );
+
+  // 2. RIGHT view (YZ plane) snaps to right outer rim (x=+55, y=15, z=0) -> depth shifts to x=+55
+  const yzPlane = {
+    origin: new THREE.Vector3(0, 0, 0),
+    uAxis: PLANE_PRESETS.YZ.uAxis.clone(),
+    vAxis: PLANE_PRESETS.YZ.vAxis.clone(),
+    normal: PLANE_PRESETS.YZ.normal.clone(),
+  };
+  const rightAlign = resolveDepthAlignmentForSnap(new THREE.Vector3(55, 15, 0), yzPlane, 5.0);
+  assert.equal(rightAlign.shifted, true);
+  const rightTemple = createRibbonGeometry(
+    [
+      new THREE.Vector3(rightAlign.offsetMm, 15, 1), // 1 mm seated into rim
+      new THREE.Vector3(rightAlign.offsetMm, 15, -90),
+      new THREE.Vector3(rightAlign.offsetMm, 0, -110),
+    ],
+    { width: 4, thickness: 4, profile: 'rectangular', closed: false, planeNormal: PLANE_PRESETS.YZ.normal }
+  );
+
+  // 3. LEFT view (YZ plane) snaps to left outer rim (x=-55, y=15, z=0) -> depth shifts to x=-55
+  const leftAlign = resolveDepthAlignmentForSnap(new THREE.Vector3(-55, 15, 0), yzPlane, 5.0);
+  assert.equal(leftAlign.shifted, true);
+  const leftTemple = createRibbonGeometry(
+    [
+      new THREE.Vector3(leftAlign.offsetMm, 15, 1),
+      new THREE.Vector3(leftAlign.offsetMm, 15, -90),
+      new THREE.Vector3(leftAlign.offsetMm, 0, -110),
+    ],
+    { width: 4, thickness: 4, profile: 'rectangular', closed: false, planeNormal: PLANE_PRESETS.YZ.normal }
+  );
+
+  for (const [label, geo, expectedX] of [
+    ['leftRing', leftRing, null],
+    ['rightRing', rightRing, null],
+    ['rightTemple', rightTemple, 55],
+    ['leftTemple', leftTemple, -55],
+  ]) {
+    const a = analyzeManifold(geo);
+    assert.equal(a.openEdges, 0, `${label} must be watertight`);
+    assert.equal(a.nonManifoldEdges, 0, `${label} must have 0 non-manifold edges`);
+    if (expectedX !== null) {
+      geo.computeBoundingBox();
+      const cx = (geo.boundingBox.min.x + geo.boundingBox.max.x) / 2;
+      assert.ok(Math.abs(cx - expectedX) < 0.1, `${label} X center expected ${expectedX}, got ${cx}`);
+    }
+    geo.dispose();
+  }
 });

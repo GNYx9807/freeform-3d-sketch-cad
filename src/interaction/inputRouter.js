@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { intersectWorkplaneSafe, projectWorldPointOntoPlane } from './workplane.js';
+import { intersectWorkplaneSafe, projectWorldPointOntoPlane, resolveDepthAlignmentForSnap } from './workplane.js';
 import { buildRectPoints2D, buildCirclePoints2D, snapPoint2DToGrid } from '../sketch/shapes2d.js';
 import { OneEuroFilter2D } from '../sketch/stabilizer.js';
 import { detectQuickShape, adjustQuickShapeLive, snapAngle2D, shouldTriggerLongPress } from '../sketch/quickShape.js';
@@ -258,9 +258,16 @@ export class InputRouter {
         this.startSnappedToSolid = Boolean(anchor.solidId);
 
         if (isPlaneDepthLocked) {
-          this.strokePlane = this.workplane.getActivePlane(true);
+          const currentPlane = this.workplane.getActivePlane(true);
+          const align = resolveDepthAlignmentForSnap(anchor.point, currentPlane, 5.0);
+          if (align.shifted && !this.workplane.surfaceLock) {
+            this.strokePlane = this.workplane.alignDepthToPoint(anchor.point);
+            this.cb.onWorkplaneDepthAligned?.(this.workplane.depthOffset, true);
+          } else {
+            this.strokePlane = currentPlane;
+          }
           this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
-          startWorldPt = projectWorldPointOntoPlane(anchor.point, this.strokePlane);
+          startWorldPt = align.pointOnPlane;
           this.startSnapPoint = startWorldPt.clone();
         } else if (anchor.kind === 'surface' && anchor.faceNormal) {
           this.strokePlane = this.workplane.lockToSurface(anchor.point, anchor.faceNormal);

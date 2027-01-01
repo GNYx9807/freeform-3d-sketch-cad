@@ -37,6 +37,34 @@ export function projectWorldPointOntoPlane(worldPoint, planeDef) {
   return p.clone().addScaledVector(n, -dist);
 }
 
+/**
+ * Smart Side-View Depth Alignment rule:
+ * - If snapped 3D point is > thresholdMm (5 mm) away from the active plane (e.g. RIGHT view at x=0
+ *   snapping to a glasses rim at x=+55 mm), shift ONLY the plane depth offset to match snapWorldPt.
+ * - If <= thresholdMm (e.g. FRONT view at z=0 snapping to a +2 mm rim front face), keep the plane
+ *   depth locked and project the point perpendicularly onto the active plane.
+ */
+export function resolveDepthAlignmentForSnap(snapWorldPoint, activePlane, thresholdMm = 5.0) {
+  const p = snapWorldPoint instanceof THREE.Vector3
+    ? snapWorldPoint.clone()
+    : new THREE.Vector3(snapWorldPoint.x, snapWorldPoint.y, snapWorldPoint.z);
+  const n = activePlane.normal.clone().normalize();
+  const signedDist = new THREE.Vector3().subVectors(p, activePlane.origin).dot(n);
+  const perpDist = Math.abs(signedDist);
+
+  if (perpDist > thresholdMm) {
+    const offsetMm = Math.round(computeAlignedPlaneOffset(p, n) * 1000) / 1000;
+    return { shifted: true, offsetMm, perpDist, pointOnPlane: p };
+  }
+
+  return {
+    shifted: false,
+    offsetMm: Math.round(computeAlignedPlaneOffset(activePlane.origin, n) * 1000) / 1000,
+    perpDist,
+    pointOnPlane: projectWorldPointOntoPlane(p, activePlane),
+  };
+}
+
 export const PLANE_DISPLAY_NAMES = {
   XZ: 'Floor XZ',
   XY: 'Front XY',
