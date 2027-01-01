@@ -1205,6 +1205,132 @@ button svg {
   }
 }
 
+.menu-meta {
+  padding: 4px 10px 2px;
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.recovery-banner {
+  position: absolute;
+  left: 50%;
+  top: 12px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: rgba(16, 40, 34, 0.94);
+  border: 1px solid var(--success);
+  border-radius: 999px;
+  color: #d1fae5;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: var(--shadow);
+  z-index: 45;
+}
+
+.recovery-banner[hidden] {
+  display: none;
+}
+
+/* Tablet Floating Numpad */
+.floating-numpad {
+  position: fixed;
+  width: 232px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  background: rgba(15, 20, 30, 0.95);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.58);
+  z-index: 90;
+}
+
+.floating-numpad[hidden] {
+  display: none;
+}
+
+.numpad-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  background: #0b0f17;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.numpad-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.numpad-display {
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #e0f2fe;
+}
+
+.numpad-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+}
+
+.numpad-grid button {
+  min-inline-size: 0;
+  min-block-size: 40px;
+  font-size: 15px;
+  font-weight: 600;
+  border-radius: 8px;
+  background: rgba(30, 41, 59, 0.92);
+  border-color: var(--border);
+}
+
+.numpad-grid button.np-util {
+  background: rgba(39, 48, 66, 0.9);
+  color: #cbd5e1;
+  font-size: 13px;
+}
+
+.numpad-grid button.np-step {
+  background: rgba(30, 58, 95, 0.72);
+  color: #93c5fd;
+  font-size: 13px;
+}
+
+.numpad-footer {
+  display: grid;
+  grid-template-columns: 1fr 1.5fr;
+  gap: 6px;
+}
+
+.numpad-footer button {
+  min-block-size: 38px;
+  border-radius: 8px;
+  font-weight: 600;
+}
+
+.np-apply {
+  background: var(--accent);
+  border-color: var(--accent-bright);
+  color: #fff;
+}
+
 /* Toast Status */
 .status-toast {
   position: absolute;

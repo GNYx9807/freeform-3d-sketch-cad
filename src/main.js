@@ -20,6 +20,8 @@ import { getSketchWorldPoints, tryAutoChainSketch } from './sketch/chain.js';
 import { buildAIContextPrompt } from './ai/designSchema.js';
 import { reconstructDesign } from './ai/reconstructor.js';
 import { McpBridgeClient } from './bridge/mcpClient.js';
+import { AutosaveManager } from './storage/autosave.js';
+import { FloatingNumpad } from './ui/floatingNumpad.js';
 import { SceneManager } from './scene/SceneManager.js';
 import { InputRouter } from './interaction/inputRouter.js';
 import { loadTemplateData } from './scene/templates.js';
@@ -121,13 +123,87 @@ class SketchCADApp {
     this.bindKeyboardShortcuts();
     this.registerServiceWorker();
 
-    // Load default rich starter template in clean State A (no selection, ~90% 3D viewport)
-    this.loadTemplate('bracket', false);
-    this.state.selectedIds = [];
-    this.refreshUI();
+    // Tablet floating numpad for numeric mm inputs (suppresses OS virtual keyboard)
+    this.numpad = new FloatingNumpad();
+
+    // IndexedDB autosave with tab-hide / pagehide flush
+    this.autosave = new AutosaveManager({
+      delayMs: 800,
+      onSaved: (ts) => this.ui.updateAutosaveStatus(ts),
+    });
 
     // Optional localhost-only MCP WebSocket bridge (silent offline on GitHub Pages)
     this.mcpClient = new McpBridgeClient(this);
+
+    // Boot session: restore from IndexedDB if present, otherwise load default template in State A
+    this.bootSession();
+  }
+
+  async bootSession() {
+    const saved = await this.autosave.load();
+    const hasContent = saved && ((saved.sketches && saved.sketches.length > 0) || (saved.solids && saved.solids.length > 0));
+    if (hasContent) {
+      this.loadSnapshot(saved);
+      if (saved.workplane) {
+        this.state.planeMode = saved.workplane.mode || 'XZ';
+        this.state.depthOffset = saved.workplane.depthOffset || 0;
+        this.sceneMgr.workplane.setMode(this.state.planeMode);
+        this.sceneMgr.workplane.setDepthOffset(this.state.depthOffset);
+      }
+      if (saved.camera?.position && saved.camera?.target) {
+        this.sceneMgr.camera.position.set(...saved.camera.position);
+        this.sceneMgr.controls.target.set(...saved.camera.target);
+        this.sceneMgr.controls.update();
+      }
+      this.state.selectedIds = [];
+      this.state.history = [];
+      this.state.historyIndex = -1;
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.updateAutosaveStatus(saved.updatedAt);
+      this.ui.showRecoveryBanner(5000);
+      return;
+    }
+
+    this.loadTemplate('bracket', false);
+    this.state.selectedIds = [];
+    this.refreshUI();
+  }
+
+  getAutosavePayload() {
+    const snap = this.state.exportProjectJSON();
+    return {
+      ...snap,
+      camera: {
+        position: [this.sceneMgr.camera.position.x, this.sceneMgr.camera.position.y, this.sceneMgr.camera.position.z],
+        target: [this.sceneMgr.controls.target.x, this.sceneMgr.controls.target.y, this.sceneMgr.controls.target.z],
+      },
+    };
+  }
+
+  scheduleAutosave() {
+    if (!this.autosave) return;
+    this.autosave.schedule(() => this.getAutosavePayload());
+  }
+
+  async resetNewScene() {
+    for (const s of this.state.solids.values()) s.geometry.dispose();
+    this.state.sketches.clear();
+    this.state.solids.clear();
+    this.state.selectedIds = [];
+    this.state.ghostSketches = false;
+    this.state.depthOffset = 0;
+    this.state.planeMode = 'XZ';
+    this.sceneMgr.workplane.setMode('XZ');
+    this.sceneMgr.workplane.setDepthOffset(0);
+    this.state.history = [];
+    this.state.historyIndex = -1;
+    this.state.pushHistory();
+    this.ui.hideRecoveryBanner();
+    await this.autosave.clear();
+    this.ui.updateAutosaveStatus(null);
+    this.refreshUI();
+    this.ui.showToast('Started a clean new scene.');
   }
 
   registerServiceWorker() {
@@ -1299,6 +1375,9 @@ class SketchCADApp {
     );
     this.ui.renderOutliner(this.state);
     this.ui.renderInspector(this.state);
+    if (this.state.sketches.size > 0 || this.state.solids.size > 0) {
+      this.scheduleAutosave();
+    }
   }
 }
 

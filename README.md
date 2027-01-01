@@ -38,6 +38,8 @@ All generated solids maintain millimeter scale and outward-facing watertight top
 - **STL / OBJ Import & Remix:** Drag & drop or click **`Import`** to load `.stl` / `.obj` meshes, auto-welded, outward-normal checked, dropped to `Y = 0`, with unit scale warnings (`×10`, `×25.4`, `×0.1`) for instant CSG remixing.
 - **Shading & Print Analysis:** `CAD Shaded`, `Matte Clay`, `Wireframe`, and **`Overhang Check`** (>45° downward surfaces highlighted in red), plus real-time bounding box, triangle count, volume (`cm³`), PLA weight (`1.24 g/cm³`), and Watertight status.
 - **Export & Save:** Binary **`.STL`**, multi-part **`.3MF`** (zero-dependency ZIP/XML, Z-up, Bambu Studio / PrusaSlicer compatible), **`.GLB`**, and **`.json`** project save/load with 30-step Undo/Redo.
+- **IndexedDB Autosave & Session Recovery:** Silently saves your workspace (`~800 ms` debounce + immediate flush on tab hide / `pagehide`), automatically restores the last session on reload (`"Son oturum kurtarıldı"` banner with one-click reset), and provides **`File ▾ → New Scene`**.
+- **Tablet Floating Numpad:** Compact glassmorphism numeric keypad (`inputmode="none"`) for all mm inputs on touch/pen devices so the OS keyboard never covers the 3D viewport.
 
 ### Starter Templates
 - **Blank Canvas**

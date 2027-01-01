@@ -43,6 +43,35 @@ export class UIController {
     }
   }
 
+  updateAutosaveStatus(timestamp) {
+    const el = document.getElementById('autosave-status');
+    if (!el) return;
+    if (!timestamp) {
+      el.textContent = 'Auto-save ready';
+      return;
+    }
+    const d = new Date(timestamp);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    el.textContent = `Auto-saved ${hh}:${mm}`;
+  }
+
+  showRecoveryBanner(durationMs = 5000) {
+    const el = document.getElementById('recovery-banner');
+    if (!el) return;
+    el.hidden = false;
+    clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = setTimeout(() => {
+      el.hidden = true;
+    }, durationMs);
+  }
+
+  hideRecoveryBanner() {
+    clearTimeout(this.recoveryTimer);
+    const el = document.getElementById('recovery-banner');
+    if (el) el.hidden = true;
+  }
+
   showToast(msg, duration = 2400) {
     this.toastEl.textContent = msg;
     this.toastEl.classList.add('visible');
@@ -67,6 +96,14 @@ export class UIController {
   }
 
   bindStaticEvents() {
+    // File menu -> New Scene & Recovery banner button
+    document.getElementById('btn-new-scene')?.addEventListener('click', () => {
+      this.app.resetNewScene();
+    });
+    document.getElementById('btn-recovery-new')?.addEventListener('click', () => {
+      this.app.resetNewScene();
+    });
+
     // Starter templates
     const tplSelect = document.getElementById('template-select');
     tplSelect.addEventListener('change', (e) => {
@@ -939,6 +976,9 @@ export class UIController {
     input.max = String(max);
     input.step = String(step);
     input.value = String(value);
+    input.dataset.numpad = 'true';
+    input.dataset.label = labelText;
+    if (min < 0) input.dataset.allowNegative = 'true';
     const handler = () => {
       const n = parseFloat(input.value);
       if (Number.isFinite(n)) onCommit(n);

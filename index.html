@@ -36,6 +36,8 @@
           <div class="menu-anchor">
             <button type="button" class="top-btn accent" id="btn-file-menu" aria-haspopup="menu" aria-expanded="false">File ▾</button>
             <div id="file-menu-popover" class="dropdown-popover" role="menu" hidden>
+              <button type="button" class="menu-item" id="btn-new-scene" role="menuitem">New Scene</button>
+              <hr class="menu-sep" />
               <button type="button" class="menu-item" id="btn-import-mesh" role="menuitem">Import (.STL / .OBJ)</button>
               <input type="file" id="file-import-mesh" accept=".stl,.obj" hidden />
               <hr class="menu-sep" />
@@ -46,6 +48,8 @@
               <button type="button" class="menu-item" id="btn-save-json" role="menuitem">Save Project (.JSON)</button>
               <button type="button" class="menu-item" id="btn-load-json" role="menuitem">Load Project (.JSON)</button>
               <input type="file" id="file-load-json" accept=".json,application/json" hidden />
+              <hr class="menu-sep" />
+              <div id="autosave-status" class="menu-meta">Auto-save ready</div>
             </div>
           </div>
 
@@ -228,7 +232,7 @@
             </div>
             <div class="field-row">
               <label for="fastener-depth">Depth (mm)</label>
-              <input type="number" id="fastener-depth" value="16" min="3" max="120" step="1" />
+              <input type="number" id="fastener-depth" value="16" min="3" max="120" step="1" data-numpad="true" data-label="Bolt Depth" />
             </div>
             <div class="action-stack">
               <button type="button" class="primary-action" id="btn-add-fastener">Add Cutter</button>
@@ -287,7 +291,7 @@
         <div id="measure-label" class="measure-label" hidden>
           <span id="measure-dist-text"></span>
           <div class="measure-scale-row">
-            <input type="number" id="measure-target-mm" step="0.1" min="0.5" max="2000" aria-label="Target distance in mm" title="Set exact distance (mm)" />
+            <input type="number" id="measure-target-mm" step="0.1" min="0.5" max="2000" data-numpad="true" data-label="Distance (mm)" aria-label="Target distance in mm" title="Set exact distance (mm)" />
             <select id="measure-scale-mode" aria-label="Scale mode">
               <option value="uniform">Uniform</option>
               <option value="axis">Axis</option>
@@ -310,6 +314,43 @@
             <button type="button" class="xs-btn" data-rescale="25.4" title="Scale inches to mm">×25.4</button>
             <button type="button" class="xs-btn" data-rescale="0.1" title="Scale down by 10x">×0.1</button>
             <button type="button" class="xs-btn" id="btn-dismiss-unit">Dismiss</button>
+          </div>
+        </div>
+
+        <div id="recovery-banner" class="recovery-banner" role="status" hidden>
+          <span>Son oturum kurtarıldı</span>
+          <button type="button" class="xs-btn" id="btn-recovery-new">Yeni Sahne</button>
+        </div>
+
+        <div id="floating-numpad" class="floating-numpad" role="dialog" aria-label="Numeric keypad" hidden>
+          <div class="numpad-header">
+            <span id="numpad-label" class="numpad-label">Value</span>
+            <span id="numpad-display" class="numpad-display">0</span>
+          </div>
+          <div class="numpad-grid">
+            <button type="button" data-key="7">7</button>
+            <button type="button" data-key="8">8</button>
+            <button type="button" data-key="9">9</button>
+            <button type="button" class="np-util" data-key="backspace" aria-label="Backspace">⌫</button>
+
+            <button type="button" data-key="4">4</button>
+            <button type="button" data-key="5">5</button>
+            <button type="button" data-key="6">6</button>
+            <button type="button" class="np-util" data-key="clear">C</button>
+
+            <button type="button" data-key="1">1</button>
+            <button type="button" data-key="2">2</button>
+            <button type="button" data-key="3">3</button>
+            <button type="button" class="np-step" data-key="+1">+1</button>
+
+            <button type="button" data-key=".">.</button>
+            <button type="button" data-key="0">0</button>
+            <button type="button" id="numpad-sign-btn" class="np-util" data-key="sign">±</button>
+            <button type="button" class="np-step" data-key="-1">−1</button>
+          </div>
+          <div class="numpad-footer">
+            <button type="button" class="np-cancel" data-key="cancel">Cancel</button>
+            <button type="button" class="np-apply" data-key="apply">Apply ↵</button>
           </div>
         </div>
 

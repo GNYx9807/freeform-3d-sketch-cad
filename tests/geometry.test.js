@@ -23,6 +23,8 @@ import { createFastenerCutterGeometry, getFastenerDimensions, orientGeometryToSu
 import { computeAlignedPlaneOffset, pickAutoPlaneWithHysteresis, computeLookAtPlaneCameraPose, PLANE_PRESETS } from '../src/interaction/workplane.js';
 import { tryAutoChainSketch, getSketchWorldPoints } from '../src/sketch/chain.js';
 import { AppState } from '../src/core/state.js';
+import { createAutosaveStore } from '../src/storage/autosave.js';
+import { createNumpadState, applyNumpadKey, commitNumpadValue } from '../src/ui/floatingNumpad.js';
 
 const XZ_PLANE = {
   origin: new THREE.Vector3(0, 0, 0),
@@ -768,4 +770,87 @@ test('Auto-clean Undo reverts Clean -> Raw on 1st Undo and deletes on 2nd Undo',
 
   const snap2 = st.undoSnapshot();
   assert.equal(snap2.sketches.length, 0);
+});
+
+test('Autosave round-trip preserves scene/workplane and falls back gracefully without indexedDB', async () => {
+  const mem = new Map();
+  const mockAdapter = {
+    async get(k) { return mem.get(k); },
+    async set(k, v) { mem.set(k, structuredClone(v)); },
+    async delete(k) { mem.delete(k); },
+  };
+
+  const store = createAutosaveStore(mockAdapter);
+  const st = new AppState();
+  st.planeMode = 'YZ';
+  st.depthOffset = 25;
+  st.sketches.set('sk_1', {
+    id: 'sk_1',
+    name: 'Test Line',
+    visible: true,
+    type: 'line',
+    closed: false,
+    is3DPolyline: false,
+    mode: 'clean',
+    snapStrength: 1,
+    confidence: 0.99,
+    params: { start: { x: 0, y: 0 }, end: { x: 40, y: 0 }, length: 40, angleDeg: 0 },
+    plane: { ...XZ_PLANE, label: 'XZ' },
+    rawPoints: [{ x: 0, y: 0 }, { x: 40, y: 0 }],
+    cleanPoints: [{ x: 0, y: 0 }, { x: 40, y: 0 }],
+    points: [{ x: 0, y: 0 }, { x: 40, y: 0 }],
+  });
+
+  const savedAt = await store.save(st.exportProjectJSON());
+  assert.ok(typeof savedAt === 'number' && savedAt > 0);
+
+  const loaded = await store.load();
+  assert.equal(loaded.workplane.mode, 'YZ');
+  assert.equal(loaded.workplane.depthOffset, 25);
+  assert.equal(loaded.sketches.length, 1);
+  assert.equal(loaded.sketches[0].id, 'sk_1');
+
+  await store.clear();
+  assert.equal(await store.load(), null);
+
+  // Graceful fallback in Node.js (no global indexedDB)
+  const fallbackStore = createAutosaveStore();
+  assert.equal(await fallbackStore.save({ test: 1 }), null);
+  assert.equal(await fallbackStore.load(), null);
+  assert.equal(await fallbackStore.clear(), false);
+});
+
+test('Floating Numpad state enforces single decimal, sign permission, step, and min/max clamping', () => {
+  let s = createNumpadState('20', { allowNegative: false, min: 1, max: 200 });
+  s = applyNumpadKey(s, '1');
+  s = applyNumpadKey(s, '4');
+  s = applyNumpadKey(s, '0');
+  assert.equal(s.text, '140');
+  assert.deepEqual(commitNumpadValue(s), { valid: true, value: 140 });
+
+  // Single decimal guard: 12..5 -> 12.5
+  let d = createNumpadState('', { allowNegative: false, min: 0, max: 500 });
+  for (const k of ['1', '2', '.', '.', '5']) d = applyNumpadKey(d, k);
+  assert.equal(d.text, '12.5');
+  d = applyNumpadKey(d, 'backspace');
+  assert.equal(d.text, '12.');
+  d = applyNumpadKey(d, '5');
+  assert.equal(d.text, '12.5');
+
+  // Sign blocked when allowNegative is false
+  d = applyNumpadKey(d, 'sign');
+  assert.equal(d.text, '12.5');
+
+  // Sign allowed & clamped when allowNegative is true
+  let n = createNumpadState('5', { allowNegative: true, min: -10, max: 10 });
+  n = applyNumpadKey(n, 'sign');
+  assert.equal(n.text, '-5');
+  for (let i = 0; i < 8; i++) n = applyNumpadKey(n, '-1');
+  assert.equal(n.text, '-10');
+  assert.deepEqual(commitNumpadValue(n), { valid: true, value: -10 });
+
+  n = applyNumpadKey(n, 'clear');
+  assert.equal(n.text, '');
+  n = applyNumpadKey(n, '+1');
+  assert.equal(n.text, '1');
 });

@@ -104,6 +104,8 @@ export class LiveDimensionOverlay {
     input1.min = '0.5';
     input1.max = '2000';
     input1.value = String(summary.primaryValue);
+    input1.dataset.numpad = 'true';
+    input1.dataset.label = this.activeSketch.type === 'circle' ? 'Diameter (mm)' : this.activeSketch.type === 'rectangle' ? 'Width (mm)' : 'Length (mm)';
     input1.ariaLabel = 'Dimension in mm';
 
     let input2 = null;
@@ -117,6 +119,8 @@ export class LiveDimensionOverlay {
       input2.min = '0.5';
       input2.max = '2000';
       input2.value = String(summary.secondaryValue);
+      input2.dataset.numpad = 'true';
+      input2.dataset.label = 'Height (mm)';
       input2.ariaLabel = 'Height in mm';
       form.append(input1, times, input2);
     } else {

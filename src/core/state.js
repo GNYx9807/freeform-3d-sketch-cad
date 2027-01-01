@@ -140,6 +140,10 @@ export class AppState {
       mirror: { ...this.mirror },
       materialMode: this.materialMode,
       ghostSketches: Boolean(this.ghostSketches),
+      workplane: {
+        mode: this.planeMode,
+        depthOffset: this.depthOffset,
+      },
       sketches,
       solids,
       selectedIds: [...this.selectedIds],
