@@ -165,8 +165,10 @@ export class AutosaveManager {
     clearTimeout(this.timer);
     this.timer = null;
     if (!this.getPayload || this.disposed) return null;
+    const getter = this.getPayload;
+    this.getPayload = null;
     try {
-      const payload = this.getPayload();
+      const payload = getter();
       if (!payload) return null;
       const ts = await this.store.save(payload);
       if (ts && this.onSaved) this.onSaved(ts);

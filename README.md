@@ -40,6 +40,11 @@ All generated solids maintain millimeter scale and outward-facing watertight top
 - **Export & Save:** Binary **`.STL`**, multi-part **`.3MF`** (zero-dependency ZIP/XML, Z-up, Bambu Studio / PrusaSlicer compatible), **`.GLB`**, and **`.json`** project save/load with 30-step Undo/Redo.
 - **IndexedDB Autosave & Session Recovery:** Silently saves your workspace (`~800 ms` debounce + immediate flush on tab hide / `pagehide` + `navigator.storage.persist()`), automatically restores the last session on reload (`"Previous session restored"` banner with one-click reset), and supports portable **`Save / Open Project (.f3d.json)`**.
 - **Tablet Floating Numpad:** Compact glassmorphism numeric keypad (`inputmode="none"`) for all mm inputs on touch/pen devices so the OS keyboard never covers the 3D viewport.
+- **v2.6.0 (Phase 1) Tablet Performance, Memory & Modular Architecture:**
+  - **Versioned WeakMap Metrics Cache:** Caches per-geometry manifold topology & local bounding boxes keyed by `position.version` / `index.version`, eliminating redundant `geometry.clone()` + `analyzeManifold()` calls on every UI refresh.
+  - **Copy-on-Write Structural-Sharing Undo/Redo:** Shares immutable `Float32Array` geometry buffers across history steps (allocating fresh copies on restore) for dramatically lower tablet RAM usage and instant Undo/Redo.
+  - **Binary IndexedDB & Dirty-Flag Autosave:** Stores `Float32Array` buffers natively via Structured Clone only when the scene is dirty, with guaranteed immediate `flush()` on `visibilitychange` / `pagehide`.
+  - **Code-Splitting & Offline Precache:** Lazy-loads Export (`.3MF`/`.GLB`/`.STL`), Import (`.STL`/`.OBJ`), AI/MCP, and Knife Slice chunks on demand while `vite.config.js` automatically injects all hashed chunks into `sw.js` for 100% offline PWA reliability.
 - **v2.5.6 Mid-Stroke Snap Suppression, Strict Stylus Palm Lock, Digitizer Spike Guard & Angle Hysteresis:**
   - **Mid-Stroke Snap Suppression:** `Freehand` strokes snap cleanly on `pointerdown` and `pointerup` without magnetic side-pulling during `pointermove` (`Rect / Circle / Line` keep full snap active).
   - **Strict `pointerId` & Stylus Palm Isolation:** Locks `activeDrawPointerId` and ignores stray touch/palm or mismatched pointer events throughout the stroke.

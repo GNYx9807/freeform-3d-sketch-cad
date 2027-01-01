@@ -22,8 +22,9 @@ import { createLinearArray, createCircularArray } from '../src/geometry/array.js
 import { createFastenerCutterGeometry, getFastenerDimensions, orientGeometryToSurface } from '../src/geometry/fasteners.js';
 import { computeAlignedPlaneOffset, projectWorldPointOntoPlane, resolveDepthAlignmentForSnap, pickAutoPlaneWithHysteresis, computeLookAtPlaneCameraPose, intersectWorkplaneSafe, PLANE_PRESETS } from '../src/interaction/workplane.js';
 import { tryAutoChainSketch, getSketchWorldPoints } from '../src/sketch/chain.js';
-import { AppState, sanitizeSnapshot } from '../src/core/state.js';
-import { createAutosaveStore } from '../src/storage/autosave.js';
+import { AppState, sanitizeSnapshot, serializeGeometryBinary, deserializeGeometry } from '../src/core/state.js';
+import { createAutosaveStore, AutosaveManager } from '../src/storage/autosave.js';
+import { computeSceneSolidMetrics, getMetricsCacheStats, resetMetricsCacheStats } from '../src/geometry/metricsCache.js';
 import { createNumpadState, applyNumpadKey, commitNumpadValue } from '../src/ui/floatingNumpad.js';
 import { findClosestPointOnSegment3D, extractFeatureEdges, pickBestSnapCandidate } from '../src/interaction/sketchSnap.js';
 import { computeSolidPushPullAnchor } from '../src/interaction/pushPullGizmo.js';
@@ -1906,4 +1907,142 @@ test('Mid-Stroke Snap Suppression & Strict Stylus Pointer Isolation', () => {
   assert.equal(shouldIgnorePointerDuringDraw(activePen, { pointerId: 20, pointerType: 'touch' }), true);
   assert.equal(shouldIgnorePointerDuringDraw(activePen, { pointerId: 99, pointerType: 'pen' }), true);
   assert.equal(shouldIgnorePointerDuringDraw({ drawing: false, activeDrawPointerId: null, activeDrawPointerType: null }, { pointerId: 20, pointerType: 'touch' }), false);
+});
+
+test('Structural-Sharing Copy-on-Write Undo/Redo shares Float32Array buffers and blocks in-place corruption', () => {
+  const state = new AppState();
+  const geoA = new THREE.BoxGeometry(20, 20, 20);
+  const geoB = new THREE.BoxGeometry(10, 10, 10);
+
+  state.solids.set('s1', {
+    id: 's1', name: 'Box A', visible: true, kind: 'solid', meta: {},
+    position: new THREE.Vector3(0, 0, 0), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1),
+    geometry: geoA,
+  });
+  state.pushHistory();
+
+  state.solids.set('s2', {
+    id: 's2', name: 'Box B', visible: true, kind: 'solid', meta: {},
+    position: new THREE.Vector3(30, 0, 0), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1),
+    geometry: geoB,
+  });
+  state.pushHistory();
+
+  const snap1 = state.history[0];
+  const snap2 = state.history[1];
+  const buf1 = snap1.solids[0].geometry.position;
+  const buf2 = snap2.solids[0].geometry.position;
+
+  assert.ok(buf1 instanceof Float32Array, 'History geometry should store binary Float32Array');
+  assert.equal(buf1, buf2, 'Unchanged solid must share the exact same Float32Array reference across history steps');
+
+  // Copy-on-write: deserialize and mutate in-place -> shared history buffer must remain untouched!
+  const origX0 = buf1[0];
+  const restored = deserializeGeometry(snap1.solids[0].geometry);
+  restored.translate(500, 0, 0);
+  assert.equal(buf1[0], origX0, 'In-place mutation on deserialized geometry must never corrupt shared history buffer');
+
+  // In-place mutation on active geoA (which bumps position.version) must invalidate binary cache on next snapshot
+  geoA.translate(100, 0, 0);
+  const snap3 = state.exportBinarySnapshot();
+  const buf3 = snap3.solids[0].geometry.position;
+  assert.notEqual(buf3, buf1, 'Mutated geometry must produce a fresh Float32Array snapshot');
+  assert.equal(buf1[0], origX0, 'Previous history snapshot remains immutable after active geometry mutation');
+
+  restored.dispose();
+  geoA.dispose();
+  geoB.dispose();
+});
+
+test('Versioned WeakMap metrics cache hits on unchanged geometry and invalidates on position.version bump', () => {
+  resetMetricsCacheStats();
+  const geo = createExtrudeGeometry(
+    [{ x: -5, y: -5 }, { x: 5, y: -5 }, { x: 5, y: 5 }, { x: -5, y: 5 }],
+    XZ_PLANE,
+    { height: 10, bevel: 0 }
+  );
+  const mesh = new THREE.Mesh(geo);
+
+  const m1 = computeSceneSolidMetrics([mesh]);
+  assert.equal(getMetricsCacheStats().misses, 1);
+  assert.equal(getMetricsCacheStats().hits, 0);
+  assert.ok(Math.abs(m1.volumeCm3 - 1.0) < 0.05, `Expected 1.0 cm³, got ${m1.volumeCm3}`);
+
+  // Move mesh without changing geometry -> must be a cache HIT!
+  mesh.position.set(25, 0, 0);
+  const m2 = computeSceneSolidMetrics([mesh]);
+  assert.equal(getMetricsCacheStats().misses, 1);
+  assert.equal(getMetricsCacheStats().hits, 1);
+  assert.ok(Math.abs(m2.volumeCm3 - 1.0) < 0.05);
+
+  // Scale mesh via transform matrix -> still cache HIT, volume scales by det(matrix) = 8x!
+  mesh.scale.set(2, 2, 2);
+  const m3 = computeSceneSolidMetrics([mesh]);
+  assert.equal(getMetricsCacheStats().hits, 2);
+  assert.ok(Math.abs(m3.volumeCm3 - 8.0) < 0.1, `Expected 8.0 cm³ after 2x scale, got ${m3.volumeCm3}`);
+
+  // In-place geometry mutation (bumps position.version) -> must INVALIDATE cache (miss)!
+  mesh.scale.set(1, 1, 1);
+  geo.scale(2, 1, 1); // 2x volume in-place
+  const m4 = computeSceneSolidMetrics([mesh]);
+  assert.equal(getMetricsCacheStats().misses, 2, 'In-place geometry.scale() must invalidate WeakMap cache');
+  assert.ok(Math.abs(m4.volumeCm3 - 2.0) < 0.1, `Expected 2.0 cm³ after in-place 2x X scale, got ${m4.volumeCm3}`);
+
+  geo.dispose();
+});
+
+test('Binary IndexedDB snapshot round-trip, dirty-flag tracking, and immediate flush work cleanly', async () => {
+  const mem = new Map();
+  const store = createAutosaveStore({
+    async get(k) { return mem.get(k); },
+    async set(k, v) { mem.set(k, v); },
+    async delete(k) { mem.delete(k); },
+  });
+
+  const state = new AppState();
+  const geo = createExtrudeGeometry(
+    [{ x: -10, y: -10 }, { x: 10, y: -10 }, { x: 10, y: 10 }, { x: -10, y: 10 }],
+    XZ_PLANE,
+    { height: 5, bevel: 0 }
+  );
+  state.solids.set('b1', {
+    id: 'b1', name: 'Plate', visible: true, kind: 'solid', meta: {},
+    position: new THREE.Vector3(0, 0, 0), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1),
+    geometry: geo,
+  });
+  state.pushHistory();
+  assert.equal(state.needsAutosave(), true);
+
+  let saveCount = 0;
+  const mgr = new AutosaveManager({
+    store,
+    delayMs: 5000, // long debounce to prove immediate flush works
+    onSaved: () => {
+      saveCount++;
+      state.markAutosaved();
+    },
+  });
+
+  mgr.schedule(() => state.exportBinarySnapshot());
+  // Simulate immediate flush on visibilitychange('hidden') / pagehide
+  const ts = await mgr.flush();
+  assert.ok(typeof ts === 'number' && ts > 0);
+  assert.equal(saveCount, 1);
+  assert.equal(state.needsAutosave(), false);
+
+  // Second flush with no pending changes must be a no-op
+  const ts2 = await mgr.flush();
+  assert.equal(ts2, null);
+  assert.equal(saveCount, 1);
+
+  const loaded = await mgr.load();
+  assert.ok(loaded.solids[0].geometry.position instanceof Float32Array);
+  const clean = sanitizeSnapshot(loaded);
+  assert.equal(clean.valid, true);
+  assert.equal(clean.solids.length, 1);
+  assert.equal(analyzeManifold(clean.solids[0].geometry).openEdges, 0);
+
+  clean.solids[0].geometry.dispose();
+  geo.dispose();
+  mgr.dispose();
 });

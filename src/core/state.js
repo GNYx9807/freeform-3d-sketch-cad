@@ -87,6 +87,9 @@ export function deserializePlane(data) {
   };
 }
 
+// Structural-sharing cache for immutable binary geometry snapshots (keyed by BufferGeometry + attribute versions)
+const geomBinarySnapshotCache = new WeakMap();
+
 export function serializeGeometry(geo) {
   const pos = geo.getAttribute('position');
   const idx = geo.getIndex();
@@ -96,29 +99,74 @@ export function serializeGeometry(geo) {
   };
 }
 
+/**
+ * Copy-on-write immutable binary geometry snapshot (Float32Array + Uint32Array/Uint16Array).
+ * Reuses the exact same TypedArray references across Undo/Redo steps and IndexedDB autosaves
+ * whenever the underlying BufferGeometry attributes have not changed (`version` check).
+ */
+export function serializeGeometryBinary(geo) {
+  const pos = geo?.getAttribute?.('position');
+  const idx = geo?.getIndex?.() || null;
+  if (!pos || !pos.array) {
+    return { position: new Float32Array(0), index: null };
+  }
+  const posVersion = pos.version ?? 0;
+  const idxVersion = idx ? (idx.version ?? 0) : -1;
+  const cached = geomBinarySnapshotCache.get(geo);
+  if (cached && cached.posVersion === posVersion && cached.idxVersion === idxVersion) {
+    return cached.snapshot;
+  }
+
+  const src = pos.array;
+  const posCopy = new Float32Array(src.length);
+  for (let i = 0; i < src.length; i++) {
+    posCopy[i] = Number.isFinite(src[i]) ? src[i] : 0;
+  }
+  const idxCopy = idx && idx.array ? idx.array.slice() : null;
+  const snapshot = Object.freeze({ position: posCopy, index: idxCopy });
+  geomBinarySnapshotCache.set(geo, { posVersion, idxVersion, snapshot });
+  return snapshot;
+}
+
 export function deserializeGeometry(data) {
-  if (!data || !Array.isArray(data.position) || data.position.length < 9 || data.position.length % 3 !== 0) {
+  const rawPos = data?.position;
+  const isPosArray = Array.isArray(rawPos);
+  const isPosTyped = rawPos instanceof Float32Array || (ArrayBuffer.isView(rawPos) && !(rawPos instanceof DataView));
+  if (!data || (!isPosArray && !isPosTyped) || rawPos.length < 9 || rawPos.length % 3 !== 0) {
     return null;
   }
-  for (let i = 0; i < data.position.length; i++) {
-    if (!isFiniteNum(data.position[i])) return null;
+
+  // Copy-on-write: ALWAYS allocate a fresh Float32Array so in-place mutations on the active
+  // scene geometry can never corrupt shared Undo/Redo history buffers.
+  const posCopy = new Float32Array(rawPos.length);
+  for (let i = 0; i < rawPos.length; i++) {
+    const v = rawPos[i];
+    if (!isFiniteNum(v)) return null;
+    posCopy[i] = v;
   }
-  const vertCount = data.position.length / 3;
+
+  const vertCount = posCopy.length / 3;
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(data.position, 3));
-  if (Array.isArray(data.index) && data.index.length > 0) {
-    if (data.index.length % 3 !== 0) {
+  geo.setAttribute('position', new THREE.BufferAttribute(posCopy, 3));
+
+  const rawIdx = data.index;
+  const isIdxArray = Array.isArray(rawIdx);
+  const isIdxTyped = ArrayBuffer.isView(rawIdx) && !(rawIdx instanceof DataView);
+  if ((isIdxArray || isIdxTyped) && rawIdx.length > 0) {
+    if (rawIdx.length % 3 !== 0) {
       geo.dispose();
       return null;
     }
-    for (let i = 0; i < data.index.length; i++) {
-      const vi = data.index[i];
+    const idxCopy = vertCount > 65535 ? new Uint32Array(rawIdx.length) : new Uint16Array(rawIdx.length);
+    for (let i = 0; i < rawIdx.length; i++) {
+      const vi = rawIdx[i];
       if (!Number.isInteger(vi) || vi < 0 || vi >= vertCount) {
         geo.dispose();
         return null;
       }
+      idxCopy[i] = vi;
     }
-    geo.setIndex(data.index);
+    geo.setIndex(new THREE.BufferAttribute(idxCopy, 1));
   }
   const pos = geo.getAttribute('position');
   if (pos && pos.count > 0) {
@@ -279,7 +327,21 @@ export class AppState {
     this.defaultRibbonProfile = 'rectangular';
     this.history = [];
     this.historyIndex = -1;
+    this.dirtyVersion = 0;
+    this.lastAutosavedVersion = -1;
     this.listeners = new Set();
+  }
+
+  markDirty() {
+    this.dirtyVersion++;
+  }
+
+  needsAutosave() {
+    return this.dirtyVersion !== this.lastAutosavedVersion;
+  }
+
+  markAutosaved() {
+    this.lastAutosavedVersion = this.dirtyVersion;
   }
 
   onChange(fn) {
@@ -291,7 +353,7 @@ export class AppState {
     for (const fn of this.listeners) fn(reason, this);
   }
 
-  exportProjectJSON() {
+  exportSnapshot({ binary = false } = {}) {
     const sketches = [];
     for (const s of this.sketches.values()) {
       sketches.push({
@@ -326,7 +388,7 @@ export class AppState {
         position: [solid.position.x, solid.position.y, solid.position.z],
         rotation: [solid.rotation.x, solid.rotation.y, solid.rotation.z],
         scale: [solid.scale.x, solid.scale.y, solid.scale.z],
-        geometry: serializeGeometry(solid.geometry),
+        geometry: binary ? serializeGeometryBinary(solid.geometry) : serializeGeometry(solid.geometry),
       });
     }
 
@@ -348,8 +410,16 @@ export class AppState {
     };
   }
 
+  exportProjectJSON() {
+    return this.exportSnapshot({ binary: false });
+  }
+
+  exportBinarySnapshot() {
+    return this.exportSnapshot({ binary: true });
+  }
+
   pushHistory() {
-    const snapshot = this.exportProjectJSON();
+    const snapshot = this.exportBinarySnapshot();
     if (this.historyIndex < this.history.length - 1) {
       this.history = this.history.slice(0, this.historyIndex + 1);
     }
@@ -359,6 +429,7 @@ export class AppState {
     } else {
       this.historyIndex++;
     }
+    this.markDirty();
   }
 
   canUndo() {

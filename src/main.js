@@ -4,24 +4,17 @@ import { AppState, nextId, syncIdCounter, sanitizeSnapshot, serializePlane, dese
 import { autoCleanSketch, smoothOrganicStroke, generatePointsFromParams, ensureCCW, boundingBox2D, hasSelfIntersection2D } from './sketch/autoClean.js';
 import { createExtrudeGeometry } from './geometry/extrude.js';
 import { createTubeGeometry, createRibbonGeometry } from './geometry/tube.js';
-import { sliceSolidWithCurve } from './modeling/sliceTool.js';
-import { computeCalibrationScaleFactor } from './scene/referenceImage.js';
 import { createLoftGeometry } from './geometry/loft.js';
 import { performBoolean, evaluateLiveBooleanMode } from './geometry/boolean.js';
 import { createMirroredGeometry, getActiveMirrorCombos } from './geometry/mirror.js';
 import { analyzeManifold, plane2DTo3D } from './geometry/manifold.js';
+import { computeSceneSolidMetrics } from './geometry/metricsCache.js';
 import { createShellGeometry } from './geometry/shell.js';
 import { applyLayFlatToSolid, dropSolidToBed, alignSolids } from './geometry/layFlat.js';
-import { buildBinarySTL, exportGLB, downloadArrayBuffer, evaluateExportPrintReadiness } from './geometry/export.js';
-import { build3MF } from './geometry/export3mf.js';
-import { importMeshFile, parseSTLBuffer, parseOBJText } from './geometry/importMesh.js';
 import { resizeSketchToDimension, resizeSolidAnchored, scaleSolidToMeasuredDistance } from './geometry/dimensions.js';
 import { createLinearArray, createCircularArray } from './geometry/array.js';
 import { createFastenerCutterGeometry, orientGeometryToSurface, getFastenerDimensions } from './geometry/fasteners.js';
 import { getSketchWorldPoints, tryAutoChainSketch } from './sketch/chain.js';
-import { buildAIContextPrompt } from './ai/designSchema.js';
-import { reconstructDesign } from './ai/reconstructor.js';
-import { McpBridgeClient } from './bridge/mcpClient.js';
 import { AutosaveManager, requestPersistentStorage } from './storage/autosave.js';
 import { FloatingNumpad } from './ui/floatingNumpad.js';
 import { LongPressMenu } from './ui/LongPressMenu.js';
@@ -29,6 +22,9 @@ import { SceneManager } from './scene/SceneManager.js';
 import { InputRouter } from './interaction/inputRouter.js';
 import { loadTemplateData } from './scene/templates.js';
 import { UIController } from './ui/UIController.js';
+import { IOController } from './app/ioController.js';
+import { AIController } from './app/aiController.js';
+import { ReferenceAndSliceController } from './app/referenceController.js';
 
 const BOOT_FLAG_KEY = 'sketch3d_booting';
 
@@ -264,15 +260,24 @@ class SketchCADApp {
       onAction: (action, hit) => this.handleLongPressAction(action, hit),
     });
 
-    // IndexedDB autosave with tab-hide / pagehide flush + persistent storage request
+    // Modular domain controllers (lazy-loading heavy Export/Import/AI/Slice chunks on demand)
+    this.io = new IOController(this);
+    this.ai = new AIController(this);
+    this.refSlice = new ReferenceAndSliceController(this);
+
+    // IndexedDB binary autosave with dirty-flag tracking & tab-hide / pagehide immediate flush
     requestPersistentStorage();
     this.autosave = new AutosaveManager({
       delayMs: 800,
-      onSaved: (ts) => this.ui.updateAutosaveStatus(ts),
+      onSaved: (ts) => {
+        this.state.markAutosaved();
+        this.ui.updateAutosaveStatus(ts);
+      },
     });
 
-    // Optional localhost-only MCP WebSocket bridge (silent offline on GitHub Pages)
-    this.mcpClient = new McpBridgeClient(this);
+    // Optional localhost-only MCP WebSocket bridge (never loaded on GitHub Pages)
+    this.mcpClient = null;
+    this.ai.initMcpIfLocalhost();
 
     // Boot session: restore from IndexedDB if present, otherwise load default template in State A
     this.bootSession();
@@ -362,7 +367,7 @@ class SketchCADApp {
   }
 
   getAutosavePayload() {
-    const snap = this.state.exportProjectJSON();
+    const snap = this.state.exportBinarySnapshot();
     return {
       ...snap,
       camera: {
@@ -373,7 +378,7 @@ class SketchCADApp {
   }
 
   scheduleAutosave() {
-    if (!this.autosave) return;
+    if (!this.autosave || !this.state.needsAutosave()) return;
     this.autosave.schedule(() => this.getAutosavePayload());
   }
 
@@ -1433,221 +1438,19 @@ class SketchCADApp {
     this.state.defaultRibbonThickness = val;
   }
 
-  getSliceTargetSolid() {
-    const selected = this.state.selectedIds
-      .map((id) => this.state.solids.get(id))
-      .find((s) => s && s.visible);
-    if (selected) return selected;
-    return Array.from(this.state.solids.values()).find((s) => s.visible) || null;
-  }
-
-  getSliceTargetCenter() {
-    const target = this.getSliceTargetSolid();
-    if (!target) return this.sceneMgr.controls.target.clone();
-    target.geometry.computeBoundingBox();
-    const bb = target.geometry.boundingBox.clone();
-    const mat = new THREE.Matrix4().compose(
-      target.position,
-      new THREE.Quaternion().setFromEuler(target.rotation),
-      target.scale
-    );
-    bb.applyMatrix4(mat);
-    const c = new THREE.Vector3();
-    bb.getCenter(c);
-    return c;
-  }
-
-  performKnifeSlice(pts2D, viewPlane) {
-    const target = this.getSliceTargetSolid();
-    if (!target) {
-      this.ui.showToast('No visible 3D solid to slice.');
-      return null;
-    }
-    try {
-      const mat = new THREE.Matrix4().compose(
-        target.position,
-        new THREE.Quaternion().setFromEuler(target.rotation),
-        target.scale
-      );
-      const res = sliceSolidWithCurve(target.geometry, mat, pts2D, viewPlane);
-      if (!res.sliced) {
-        this.ui.showToast(res.reason || 'Slice line did not split the solid.', res.reverted ? 4500 : 2800);
-        return null;
-      }
-
-      if (this.pendingSlice) this.resolvePendingSlice('cancel');
-      this.pendingSlice = {
-        targetId: target.id,
-        wasVisible: target.visible,
-        ...res,
-      };
-      target.visible = false;
-      this.sceneMgr.syncSolids(
-        this.state.solids,
-        this.state.selectedIds,
-        this.state.materialMode,
-        this.state.transformMode,
-        this.state.tool
-      );
-      this.sceneMgr.showSlicePreview(res.partA, res.partB, res.smaller);
-      const bar = document.getElementById('slice-bar');
-      if (bar) bar.hidden = false;
-      this.ui.showToast('Slice preview ready — choose which side to keep.');
-      return res;
-    } catch (err) {
-      this.ui.showToast(`Slice failed: ${err.message}`);
-      return null;
-    }
-  }
-
-  resolvePendingSlice(choice) {
-    if (!this.pendingSlice) return;
-    const { targetId, wasVisible, partA, partB } = this.pendingSlice;
-    this.pendingSlice = null;
-    this.sceneMgr.clearSlicePreview();
-    const bar = document.getElementById('slice-bar');
-    if (bar) bar.hidden = true;
-
-    const target = this.state.solids.get(targetId);
-    if (choice === 'cancel' || !target) {
-      partA?.dispose();
-      partB?.dispose();
-      if (target) target.visible = wasVisible;
-      this.refreshUI();
-      return;
-    }
-
-    target.geometry.dispose();
-    this.state.solids.delete(target.id);
-
-    const created = [];
-    if (choice === 'dropA') {
-      partA.dispose();
-      const kept = this.createSolidRecord(`${target.name}`, 'slice', partB, {});
-      this.state.solids.set(kept.id, kept);
-      created.push(kept.id);
-    } else if (choice === 'dropB') {
-      partB.dispose();
-      const kept = this.createSolidRecord(`${target.name}`, 'slice', partA, {});
-      this.state.solids.set(kept.id, kept);
-      created.push(kept.id);
-    } else {
-      const a = this.createSolidRecord(`${target.name} A`, 'slice', partA, {});
-      const b = this.createSolidRecord(`${target.name} B`, 'slice', partB, {});
-      this.state.solids.set(a.id, a);
-      this.state.solids.set(b.id, b);
-      created.push(a.id, b.id);
-    }
-
-    this.state.selectedIds = created;
-    this.state.tool = 'select';
-    this.state.pushHistory();
-    this.refreshUI();
-    this.ui.showToast(choice === 'keepBoth' ? 'Solid split into two watertight parts.' : 'Slice applied.');
-  }
-
-  async loadReferenceImageFile(file) {
-    try {
-      const plane = this.sceneMgr.workplane.getActivePlane(true);
-      await this.sceneMgr.refImage.loadFromFile(file, plane);
-      const bar = document.getElementById('ref-image-bar');
-      if (bar) bar.hidden = false;
-      this.sceneMgr.requestRender();
-      this.ui.showToast('Trace photo added — use Calibrate (2 pts) to scale in mm.');
-    } catch (err) {
-      this.ui.showToast(`Could not load photo: ${err.message}`);
-    }
-  }
-
-  loadReferenceImageElement(img) {
-    const plane = this.sceneMgr.workplane.getActivePlane(true);
-    const info = this.sceneMgr.refImage.loadFromImageElement(img, plane);
-    const bar = document.getElementById('ref-image-bar');
-    if (bar) bar.hidden = false;
-    this.sceneMgr.requestRender();
-    return info;
-  }
-
-  setReferenceImageOpacity(opacity) {
-    this.sceneMgr.refImage.setOpacity(opacity);
-    this.sceneMgr.requestRender();
-  }
-
-  toggleReferenceImageVisible() {
-    const next = !this.sceneMgr.refImage.visible;
-    this.sceneMgr.refImage.setVisible(next);
-    this.sceneMgr.requestRender();
-    return next;
-  }
-
-  removeReferenceImage() {
-    this.cancelReferenceCalibration();
-    this.sceneMgr.refImage.clear();
-    const bar = document.getElementById('ref-image-bar');
-    if (bar) bar.hidden = true;
-    this.sceneMgr.requestRender();
-    this.ui.showToast('Trace photo removed.');
-  }
-
-  startReferenceCalibration() {
-    if (!this.sceneMgr.refImage.hasImage()) return;
-    this.calPoints = [];
-    this.state.tool = 'calibrateImage';
-    this.refreshUI();
-    this.ui.showToast('Click the first known point on the photo.');
-  }
-
-  pickCalibrationPoint(ndc) {
-    const plane = this.sceneMgr.refImage.plane || this.sceneMgr.workplane.getActivePlane(true);
-    this.sceneMgr.raycaster.setFromCamera(ndc, this.sceneMgr.camera);
-    const threePlane = new THREE.Plane().setFromNormalAndCoplanarPoint(plane.normal, plane.origin);
-    const pt = new THREE.Vector3();
-    if (!this.sceneMgr.raycaster.ray.intersectPlane(threePlane, pt)) return;
-
-    this.calPoints = this.calPoints || [];
-    this.calPoints.push(pt);
-    if (this.calPoints.length === 1) {
-      this.ui.showToast('First point set. Now click the second known point.');
-      return;
-    }
-
-    const pop = document.getElementById('ref-cal-popover');
-    if (pop) pop.hidden = false;
-    const inp = document.getElementById('ref-cal-mm');
-    if (inp && this.numpad?.isTouchMode?.()) {
-      this.numpad.openFor(inp);
-    } else if (inp) {
-      inp.focus();
-      inp.select();
-    }
-    this.ui.showToast('Enter the real distance in mm between the two points.');
-  }
-
-  applyReferenceCalibration(targetMm) {
-    if (!this.calPoints || this.calPoints.length < 2) return null;
-    const res = computeCalibrationScaleFactor(this.calPoints[0], this.calPoints[1], targetMm);
-    if (!res.valid) {
-      this.ui.showToast('Invalid calibration points or distance.');
-      return null;
-    }
-    this.sceneMgr.refImage.applyScaleFactor(res.scaleFactor);
-    this.cancelReferenceCalibration();
-    this.state.tool = 'sketch';
-    this.refreshUI();
-    this.sceneMgr.requestRender();
-    this.ui.showToast(`Photo calibrated to ${targetMm} mm (×${res.scaleFactor.toFixed(2)}).`);
-    return res;
-  }
-
-  cancelReferenceCalibration() {
-    this.calPoints = [];
-    const pop = document.getElementById('ref-cal-popover');
-    if (pop) pop.hidden = true;
-    if (this.state.tool === 'calibrateImage') {
-      this.state.tool = 'sketch';
-      this.refreshUI();
-    }
-  }
+  getSliceTargetSolid() { return this.refSlice.getSliceTargetSolid(); }
+  getSliceTargetCenter() { return this.refSlice.getSliceTargetCenter(); }
+  performKnifeSlice(pts2D, viewPlane) { return this.refSlice.performKnifeSlice(pts2D, viewPlane); }
+  resolvePendingSlice(choice) { return this.refSlice.resolvePendingSlice(choice); }
+  loadReferenceImageFile(file) { return this.refSlice.loadReferenceImageFile(file); }
+  loadReferenceImageElement(img) { return this.refSlice.loadReferenceImageElement(img); }
+  setReferenceImageOpacity(opacity) { return this.refSlice.setReferenceImageOpacity(opacity); }
+  toggleReferenceImageVisible() { return this.refSlice.toggleReferenceImageVisible(); }
+  removeReferenceImage() { return this.refSlice.removeReferenceImage(); }
+  startReferenceCalibration() { return this.refSlice.startReferenceCalibration(); }
+  pickCalibrationPoint(ndc) { return this.refSlice.pickCalibrationPoint(ndc); }
+  applyReferenceCalibration(targetMm) { return this.refSlice.applyReferenceCalibration(targetMm); }
+  cancelReferenceCalibration() { return this.refSlice.cancelReferenceCalibration(); }
 
   shellSolid(solid, wallThicknessMm = 2.0, openFace = 'top') {
     if (!solid) return;
@@ -2086,6 +1889,7 @@ class SketchCADApp {
   undo() {
     const snap = this.state.undoSnapshot();
     if (snap) {
+      this.state.markDirty();
       this.loadSnapshot(snap);
       this.ui.showToast('Undo');
     }
@@ -2094,6 +1898,7 @@ class SketchCADApp {
   redo() {
     const snap = this.state.redoSnapshot();
     if (snap) {
+      this.state.markDirty();
       this.loadSnapshot(snap);
       this.ui.showToast('Redo');
     }
@@ -2113,184 +1918,15 @@ class SketchCADApp {
     if (toast) this.ui.showToast(tpl.message);
   }
 
-  saveProjectJSON() {
-    const json = JSON.stringify(this.state.exportProjectJSON(), null, 2);
-    const buf = new TextEncoder().encode(json).buffer;
-    downloadArrayBuffer(buf, 'sketch3d-project.f3d.json', 'application/json');
-    this.ui.showToast('Saved sketch3d-project.f3d.json');
-  }
-
-  async loadProjectFile(file) {
-    try {
-      const text = await file.text();
-      const data = JSON.parse(text);
-      if (!data || typeof data !== 'object' || (!Array.isArray(data.sketches) && !Array.isArray(data.solids))) {
-        this.ui.showToast('Invalid project file — current scene was kept unchanged.', 4000);
-        return false;
-      }
-      const clean = sanitizeSnapshot(data);
-      if (!clean.valid && (data.sketches?.length > 0 || data.solids?.length > 0)) {
-        this.ui.showToast('Invalid project file — current scene was kept unchanged.', 4000);
-        return false;
-      }
-      this.loadSnapshot(data);
-      this.state.pushHistory();
-      this.autosave?.flush?.();
-      this.ui.showToast(`Opened ${file.name}`);
-      return true;
-    } catch {
-      this.ui.showToast('Invalid project file — current scene was kept unchanged.', 4000);
-      return false;
-    }
-  }
-
-  async importMeshFromFile(file, unit = 'mm') {
-    try {
-      const res = await importMeshFile(file, { unit, centerXZ: true, dropToBed: true });
-      const solid = this.createSolidRecord(res.name, 'imported', res.geometry, {
-        sourceFile: res.sourceFile,
-        format: res.format,
-        unit: res.unit,
-      });
-      this.state.solids.set(solid.id, solid);
-      this.state.selectedIds = [solid.id];
-      this.lastImportedId = solid.id;
-      this.state.pushHistory();
-      this.refreshUI();
-      if (res.scaleWarning) {
-        this.ui.showUnitWarning(res.scaleWarning.message);
-      } else {
-        this.ui.hideUnitWarning();
-      }
-      const wt = res.analysis.isWatertight ? 'watertight' : `${res.analysis.openEdges} open edges`;
-      this.ui.showToast(`Imported ${res.sourceFile} (${wt}, dropped to Y=0).`);
-      return solid;
-    } catch (err) {
-      this.ui.showToast(`Import failed: ${err.message}`);
-      return null;
-    }
-  }
-
-  importMeshFromBuffer(name, format, data, unit = 'mm') {
-    const res = format === 'obj'
-      ? parseOBJText(data, { unit, centerXZ: true, dropToBed: true })
-      : parseSTLBuffer(data, { unit, centerXZ: true, dropToBed: true });
-    const solid = this.createSolidRecord(name, 'imported', res.geometry, {
-      sourceFile: `${name}.${format}`,
-      format,
-      unit: res.unit,
-    });
-    this.state.solids.set(solid.id, solid);
-    this.state.selectedIds = [solid.id];
-    this.lastImportedId = solid.id;
-    this.state.pushHistory();
-    this.refreshUI();
-    if (res.scaleWarning) {
-      this.ui.showUnitWarning(res.scaleWarning.message);
-    } else {
-      this.ui.hideUnitWarning();
-    }
-    return { solid, analysis: res.analysis, scaleWarning: res.scaleWarning };
-  }
-
-  rescaleLastImported(factor) {
-    const id = this.lastImportedId && this.state.solids.has(this.lastImportedId)
-      ? this.lastImportedId
-      : this.state.selectedIds.find((sid) => this.state.solids.has(sid));
-    if (!id || !Number.isFinite(factor) || factor <= 0) return;
-    const solid = this.state.solids.get(id);
-    solid.geometry.scale(factor, factor, factor);
-    solid.geometry.computeVertexNormals();
-    solid.geometry.computeBoundingBox();
-    solid.geometry.computeBoundingSphere();
-    dropSolidToBed(solid);
-    this.ui.hideUnitWarning();
-    this.state.pushHistory();
-    this.refreshUI();
-    this.ui.showToast(`Rescaled "${solid.name}" by ×${factor}.`);
-  }
-
-  confirmExportWithGate(format, meshes, doExportFn) {
-    const readiness = evaluateExportPrintReadiness(meshes);
-    if (readiness.printable) {
-      doExportFn();
-      return;
-    }
-    const overlay = document.getElementById('export-warn-overlay');
-    const msgEl = document.getElementById('export-warn-msg');
-    const anywayBtn = document.getElementById('btn-export-anyway');
-    const cancelBtn = document.getElementById('btn-export-cancel');
-    if (!overlay || !msgEl || !anywayBtn || !cancelBtn) {
-      doExportFn();
-      return;
-    }
-    const issueCount = readiness.openEdges + readiness.nonManifoldEdges;
-    msgEl.textContent = `${issueCount} open/non-manifold edges detected — your slicer may require auto-repair.`;
-    overlay.hidden = false;
-
-    const cleanup = () => {
-      overlay.hidden = true;
-      anywayBtn.onclick = null;
-      cancelBtn.onclick = null;
-    };
-    anywayBtn.onclick = () => {
-      cleanup();
-      doExportFn();
-    };
-    cancelBtn.onclick = () => {
-      cleanup();
-      this.ui.showToast(`${format.toUpperCase()} export canceled.`);
-    };
-  }
-
-  exportSTL() {
-    const meshes = this.sceneMgr.getVisibleSolidMeshes();
-    if (meshes.length === 0) {
-      this.ui.showToast('No visible solids to export.');
-      return;
-    }
-    this.confirmExportWithGate('stl', meshes, () => {
-      try {
-        const buf = buildBinarySTL(meshes);
-        downloadArrayBuffer(buf, 'sketch3d-model.stl', 'model/stl');
-        this.ui.showToast(`Exported print-ready watertight .STL (${(buf.byteLength / 1024).toFixed(1)} KB).`);
-      } catch (err) {
-        this.ui.showToast(`STL export failed: ${err.message}`);
-      }
-    });
-  }
-
-  export3MF() {
-    const meshes = this.sceneMgr.getVisibleSolidMeshes();
-    if (meshes.length === 0) {
-      this.ui.showToast('No visible solids to export.');
-      return;
-    }
-    this.confirmExportWithGate('3mf', meshes, () => {
-      try {
-        const buf = build3MF(meshes);
-        downloadArrayBuffer(buf, 'sketch3d-model.3mf', 'model/3mf');
-        this.ui.showToast(`Exported print-ready watertight .3MF (${meshes.length} part(s), ${(buf.byteLength / 1024).toFixed(1)} KB).`);
-      } catch (err) {
-        this.ui.showToast(`.3MF export failed: ${err.message}`);
-      }
-    });
-  }
-
-  async exportGLB() {
-    const meshes = this.sceneMgr.getVisibleSolidMeshes();
-    if (meshes.length === 0) {
-      this.ui.showToast('No visible solids to export.');
-      return;
-    }
-    try {
-      const buf = await exportGLB(meshes);
-      downloadArrayBuffer(buf, 'sketch3d-model.glb', 'model/gltf-binary');
-      this.ui.showToast(`Exported GLB (${(buf.byteLength / 1024).toFixed(1)} KB).`);
-    } catch (err) {
-      this.ui.showToast(`GLB export failed: ${err.message}`);
-    }
-  }
+  saveProjectJSON() { return this.io.saveProjectJSON(); }
+  loadProjectFile(file) { return this.io.loadProjectFile(file); }
+  importMeshFromFile(file, unit = 'mm') { return this.io.importMeshFromFile(file, unit); }
+  importMeshFromBuffer(name, format, data, unit = 'mm') { return this.io.importMeshFromBuffer(name, format, data, unit); }
+  rescaleLastImported(factor) { return this.io.rescaleLastImported(factor); }
+  confirmExportWithGate(format, meshes, doExportFn) { return this.io.confirmExportWithGate(format, meshes, doExportFn); }
+  exportSTL() { return this.io.exportSTL(); }
+  export3MF() { return this.io.export3MF(); }
+  exportGLB() { return this.io.exportGLB(); }
 
   updateMetrics() {
     const meshes = this.sceneMgr.getVisibleSolidMeshes();
@@ -2298,44 +1934,7 @@ class SketchCADApp {
       this.ui.updateAnalysis(null);
       return;
     }
-
-    let totalTris = 0;
-    let totalVolCm3 = 0;
-    let totalWeight = 0;
-    let openEdges = 0;
-    let nonManifold = 0;
-    const min = new THREE.Vector3(Infinity, Infinity, Infinity);
-    const max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
-
-    for (const mesh of meshes) {
-      mesh.updateWorldMatrix(true, false);
-      const temp = mesh.geometry.clone();
-      temp.applyMatrix4(mesh.matrixWorld);
-      const a = analyzeManifold(temp);
-      temp.dispose();
-
-      totalTris += a.triangleCount;
-      totalVolCm3 += a.volumeCm3;
-      totalWeight += a.plaWeightGrams;
-      openEdges += a.openEdges;
-      nonManifold += a.nonManifoldEdges;
-      min.min(new THREE.Vector3(...a.boundingBox.min));
-      max.max(new THREE.Vector3(...a.boundingBox.max));
-    }
-
-    this.ui.updateAnalysis({
-      triangleCount: totalTris,
-      volumeCm3: totalVolCm3,
-      plaWeightGrams: totalWeight,
-      openEdges,
-      nonManifoldEdges: nonManifold,
-      isWatertight: totalTris > 0 && openEdges === 0 && nonManifold === 0,
-      boundingBox: {
-        width: max.x - min.x,
-        height: max.y - min.y,
-        depth: max.z - min.z,
-      },
-    });
+    this.ui.updateAnalysis(computeSceneSolidMetrics(meshes));
   }
 
   refreshSceneAndMetrics() {
@@ -2351,109 +1950,12 @@ class SketchCADApp {
     this.updateMetrics();
   }
 
-  getSerializedCadState() {
-    const snap = this.state.exportProjectJSON();
-    return {
-      ghostSketches: Boolean(this.state.ghostSketches),
-      selectedIds: [...this.state.selectedIds],
-      sketches: snap.sketches,
-      solids: snap.solids.map((s) => ({
-        id: s.id,
-        name: s.name,
-        kind: s.kind,
-        visible: s.visible,
-        position: s.position,
-        rotation: s.rotation,
-        scale: s.scale,
-      })),
-    };
-  }
-
-  async copyAIContextPrompt() {
-    const prompt = buildAIContextPrompt(this.state.exportProjectJSON());
-    try {
-      await navigator.clipboard.writeText(prompt);
-      this.ui.showToast('Copied 3D context prompt to clipboard.');
-    } catch {
-      const ta = document.getElementById('ai-json-input');
-      if (ta) {
-        ta.value = prompt;
-        ta.select();
-      }
-      this.ui.showToast('Clipboard blocked — prompt placed in text box.');
-    }
-    return prompt;
-  }
-
-  applyCleanDesignPayload(payload) {
-    const res = reconstructDesign(payload);
-    if (res.mode === 'replace') {
-      for (const s of this.state.solids.values()) s.geometry.dispose();
-      this.state.solids.clear();
-    }
-    const createdIds = [];
-    for (const s of res.solids) {
-      const rec = this.createSolidRecord(s.name, s.kind, s.geometry, s.meta);
-      this.state.solids.set(rec.id, rec);
-      createdIds.push(rec.id);
-    }
-    if (res.ghostSketches && this.state.sketches.size > 0) {
-      this.state.ghostSketches = true;
-    }
-    this.state.selectedIds = createdIds;
-    this.state.pushHistory();
-    this.refreshUI();
-    this.ui.showToast(`Applied AI design: ${createdIds.length} clean solid(s).`);
-    return { createdIds, ghostSketches: this.state.ghostSketches };
-  }
-
-  toggleGhostSketches(force) {
-    this.state.ghostSketches = typeof force === 'boolean' ? force : !this.state.ghostSketches;
-    this.refreshUI();
-    this.ui.showToast(this.state.ghostSketches ? 'Ghost Sketches ON' : 'Ghost Sketches OFF');
-    return { ghostSketches: this.state.ghostSketches };
-  }
-
-  updateSolidById(id, patch = {}) {
-    const solid = this.state.solids.get(id);
-    if (!solid) throw new Error(`Solid not found: ${id}`);
-    if (typeof patch.name === 'string') solid.name = patch.name;
-    if (typeof patch.visible === 'boolean') solid.visible = patch.visible;
-    if (Array.isArray(patch.position) && patch.position.length === 3) {
-      solid.position.set(patch.position[0], patch.position[1], patch.position[2]);
-    }
-    if (Array.isArray(patch.rotationDeg) && patch.rotationDeg.length === 3) {
-      solid.rotation.set(
-        (patch.rotationDeg[0] * Math.PI) / 180,
-        (patch.rotationDeg[1] * Math.PI) / 180,
-        (patch.rotationDeg[2] * Math.PI) / 180
-      );
-    }
-    if (Array.isArray(patch.scale) && patch.scale.length === 3) {
-      solid.scale.set(patch.scale[0], patch.scale[1], patch.scale[2]);
-    }
-    this.state.pushHistory();
-    this.refreshUI();
-    return { id: solid.id, name: solid.name, visible: solid.visible };
-  }
-
-  deleteSolidsById(ids = []) {
-    const deleted = [];
-    for (const id of ids) {
-      const solid = this.state.solids.get(id);
-      if (solid) {
-        solid.geometry.dispose();
-        this.state.solids.delete(id);
-        deleted.push(id);
-      }
-    }
-    this.state.selectedIds = this.state.selectedIds.filter((id) => !deleted.includes(id));
-    if (deleted.length > 0) {
-      this.state.pushHistory();
-      this.refreshUI();
-    }
-    return { deleted };
-  }
+  getSerializedCadState() { return this.ai.getSerializedCadState(); }
+  copyAIContextPrompt() { return this.ai.copyAIContextPrompt(); }
+  applyCleanDesignPayload(payload) { return this.ai.applyCleanDesignPayload(payload); }
+  toggleGhostSketches(force) { return this.ai.toggleGhostSketches(force); }
+  updateSolidById(id, patch = {}) { return this.ai.updateSolidById(id, patch); }
+  deleteSolidsById(ids = []) { return this.ai.deleteSolidsById(ids); }
 
   refreshUI() {
     this.refreshSceneAndMetrics();

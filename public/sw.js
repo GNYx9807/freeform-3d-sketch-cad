@@ -1,9 +1,12 @@
-const CACHE_NAME = 'sketch3d-cad-v2.5.6';
+const CACHE_NAME = 'sketch3d-cad-v2.6.0';
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
+const PRECACHE_ASSETS = /* __PRECACHE_ASSETS__ */ [];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => {})
+    caches.open(CACHE_NAME)
+      .then((cache) => Promise.allSettled([...APP_SHELL, ...PRECACHE_ASSETS].map((url) => cache.add(url))))
+      .catch(() => {})
   );
   self.skipWaiting();
 });
