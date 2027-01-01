@@ -7,7 +7,7 @@ import { analyzeManifold } from '../src/geometry/manifold.js';
 import { createExtrudeGeometry } from '../src/geometry/extrude.js';
 import { createTubeGeometry, createRibbonGeometry } from '../src/geometry/tube.js';
 import { createLoftGeometry } from '../src/geometry/loft.js';
-import { performBoolean } from '../src/geometry/boolean.js';
+import { performBoolean, evaluateLiveBooleanMode } from '../src/geometry/boolean.js';
 import { createMirroredGeometry } from '../src/geometry/mirror.js';
 import { buildBinarySTL, evaluateExportPrintReadiness } from '../src/geometry/export.js';
 import { createShellGeometry } from '../src/geometry/shell.js';
@@ -25,7 +25,7 @@ import { tryAutoChainSketch, getSketchWorldPoints } from '../src/sketch/chain.js
 import { AppState, sanitizeSnapshot } from '../src/core/state.js';
 import { createAutosaveStore } from '../src/storage/autosave.js';
 import { createNumpadState, applyNumpadKey, commitNumpadValue } from '../src/ui/floatingNumpad.js';
-import { findClosestPointOnSegment3D } from '../src/interaction/sketchSnap.js';
+import { findClosestPointOnSegment3D, extractFeatureEdges } from '../src/interaction/sketchSnap.js';
 import { computeSolidPushPullAnchor } from '../src/interaction/pushPullGizmo.js';
 import { sliceSolidWithCurve } from '../src/modeling/sliceTool.js';
 import { computeCalibrationScaleFactor } from '../src/scene/referenceImage.js';
@@ -1312,4 +1312,116 @@ test('True figure-8 stroke is still caught and rejected after organic smoothing'
     () => createExtrudeGeometry(res.cleanPoints, XZ_PLANE, { height: 6 }),
     /Outline crosses itself/
   );
+});
+
+test('True Feature-Edge Filter ignores flat-face diagonals and returns exact outer edges & corners', () => {
+  const box = new THREE.BoxGeometry(40, 20, 30);
+  const feat = extractFeatureEdges(box, 15);
+  assert.equal(feat.edges.length, 12, `Box must have 12 true outer edges (got ${feat.edges.length})`);
+  assert.equal(feat.corners.length, 8, `Box must have 8 true corners (got ${feat.corners.length})`);
+  assert.equal(feat.midpoints.length, 12, 'Each of the 12 outer edges must have 1 midpoint');
+  box.dispose();
+});
+
+test('Instant Cut mode carves a watertight through-hole into a host solid', () => {
+  const basePts = [
+    { x: -30, y: -20 },
+    { x: 30, y: -20 },
+    { x: 30, y: 20 },
+    { x: -30, y: 20 },
+  ];
+  const hostGeo = createExtrudeGeometry(basePts, XZ_PLANE, { height: 20, bevel: 0 });
+  const baseVol = analyzeManifold(hostGeo).volumeCm3;
+
+  const topPlane = {
+    origin: new THREE.Vector3(0, 20, 0),
+    uAxis: new THREE.Vector3(1, 0, 0),
+    vAxis: new THREE.Vector3(0, 0, -1),
+    normal: new THREE.Vector3(0, 1, 0),
+  };
+  const holePts = [];
+  for (let i = 0; i < 20; i++) {
+    const a = (i / 20) * Math.PI * 2;
+    holePts.push({ x: Math.cos(a) * 8, y: Math.sin(a) * 8 });
+  }
+
+  const cutRes = evaluateLiveBooleanMode({
+    hostBaseGeo: hostGeo,
+    points2D: holePts,
+    plane: topPlane,
+    cutDepth: 25,
+    mode: 'cut',
+  });
+  assert.equal(cutRes.ok, true);
+  assert.equal(cutRes.analysis.openEdges, 0);
+  assert.equal(cutRes.analysis.nonManifoldEdges, 0);
+  assert.ok(cutRes.analysis.volumeCm3 < baseVol - 3, 'Through-hole must reduce solid volume');
+  cutRes.mergedGeo.dispose();
+  hostGeo.dispose();
+});
+
+test('Live Separate -> Add -> Cut switching stays strictly watertight on preserved host base', () => {
+  const basePts = [
+    { x: -25, y: -20 },
+    { x: 25, y: -20 },
+    { x: 25, y: 20 },
+    { x: -25, y: 20 },
+  ];
+  const hostBaseGeo = createExtrudeGeometry(basePts, XZ_PLANE, { height: 18, bevel: 0 });
+  const baseVol = analyzeManifold(hostBaseGeo).volumeCm3;
+
+  const topPlane = {
+    origin: new THREE.Vector3(0, 18, 0),
+    uAxis: new THREE.Vector3(1, 0, 0),
+    vAxis: new THREE.Vector3(0, 0, -1),
+    normal: new THREE.Vector3(0, 1, 0),
+  };
+  const bossPts = [
+    { x: -8, y: -8 },
+    { x: 8, y: -8 },
+    { x: 8, y: 8 },
+    { x: -8, y: 8 },
+  ];
+
+  const sep = evaluateLiveBooleanMode({ hostBaseGeo, points2D: bossPts, plane: topPlane, height: 10, mode: 'separate' });
+  assert.equal(sep.ok, true);
+  assert.equal(sep.analysis.openEdges, 0);
+  assert.equal(sep.analysis.nonManifoldEdges, 0);
+
+  const add = evaluateLiveBooleanMode({ hostBaseGeo, points2D: bossPts, plane: topPlane, height: 10, mode: 'add' });
+  assert.equal(add.ok, true);
+  assert.equal(add.analysis.openEdges, 0);
+  assert.equal(add.analysis.nonManifoldEdges, 0);
+  assert.ok(add.analysis.volumeCm3 > baseVol + 2, 'Add must increase merged volume');
+
+  const cut = evaluateLiveBooleanMode({ hostBaseGeo, points2D: bossPts, plane: topPlane, cutDepth: 10, mode: 'cut' });
+  assert.equal(cut.ok, true);
+  assert.equal(cut.analysis.openEdges, 0);
+  assert.equal(cut.analysis.nonManifoldEdges, 0);
+  assert.ok(cut.analysis.volumeCm3 < baseVol - 2, 'Cut must decrease merged volume');
+
+  sep.hostGeo.dispose();
+  sep.childGeo.dispose();
+  add.mergedGeo.dispose();
+  cut.mergedGeo.dispose();
+  hostBaseGeo.dispose();
+});
+
+test('One-tap Hollow (2.0 mm wall) produces a watertight open-top shell', () => {
+  const boxPts = [
+    { x: -20, y: -20 },
+    { x: 20, y: -20 },
+    { x: 20, y: 20 },
+    { x: -20, y: 20 },
+  ];
+  const block = createExtrudeGeometry(boxPts, XZ_PLANE, { height: 24, bevel: 0 });
+  const origVol = analyzeManifold(block).volumeCm3;
+
+  const hollow = createShellGeometry(block, { wallThicknessMm: 2.0, openFace: 'top' });
+  const a = analyzeManifold(hollow);
+  assert.equal(a.openEdges, 0, 'Hollow shell must have 0 open edges');
+  assert.equal(a.nonManifoldEdges, 0, 'Hollow shell must have 0 non-manifold edges');
+  assert.ok(a.volumeCm3 > 1 && a.volumeCm3 < origVol * 0.65, 'Hollow shell must significantly reduce interior volume');
+  hollow.dispose();
+  block.dispose();
 });

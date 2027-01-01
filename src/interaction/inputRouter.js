@@ -244,7 +244,13 @@ export class InputRouter {
           this.cb.onGrazingAngleChange?.(false);
           const normal = anchor.faceNormal || this.workplane.getActivePlane().normal;
           this.cb.onHoverPoint?.(anchor.point, normal, { showRing: true, anchorKind: anchor.kind });
+          if (anchor.kind === 'edge' && anchor.edgeSegment) {
+            this.cb.onHoverFeatureEdge?.(anchor.edgeSegment[0], anchor.edgeSegment[1]);
+          } else {
+            this.cb.onHoverFeatureEdge?.(null, null);
+          }
         } else {
+          this.cb.onHoverFeatureEdge?.(null, null);
           const plane = this.workplane.getActivePlane();
           const safeHit = intersectWorkplaneSafe(this.raycaster.ray, plane, { maxDistMm: 500 });
           this.cb.onGrazingAngleChange?.(safeHit.grazing);
@@ -256,6 +262,7 @@ export class InputRouter {
         }
       } else {
         this.cb.clearSnapIndicator?.();
+        this.cb.onHoverFeatureEdge?.(null, null);
         this.cb.onGrazingAngleChange?.(false);
         this.cb.onHoverLeave?.();
       }
@@ -354,6 +361,7 @@ export class InputRouter {
   onPointerLeave() {
     if (!this.drawing) {
       this.cb.onHoverLeave?.();
+      this.cb.onHoverFeatureEdge?.(null, null);
       this.cb.clearSnapIndicator?.();
     }
   }

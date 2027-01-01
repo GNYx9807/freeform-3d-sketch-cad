@@ -96,7 +96,8 @@ export class PushPullGizmo {
 
     this.sketch = null;
     this.solid = null;
-    this.mode = null; // 'sketch' | 'autoSolid' | 'ribbon'
+    this.liveSession = null;
+    this.mode = null; // 'sketch' | 'autoSolid' | 'ribbon' | 'liveSession'
     this.dragging = false;
     this.editing = false;
     this.dragPlane = new THREE.Plane();
@@ -112,17 +113,55 @@ export class PushPullGizmo {
     if (this.badgeEl) {
       this.badgeEl.addEventListener('pointerdown', (e) => e.stopPropagation());
       this.badgeEl.addEventListener('click', (e) => {
-        if (this.editing || !this.solid) return;
+        if (this.editing || (!this.solid && !this.liveSession)) return;
         e.stopPropagation();
         this.openEditor();
       });
     }
   }
 
+  attachToLiveSession(session) {
+    if (this.dragging) return;
+    if (this.editing && this.liveSession === session) return;
+    this.editing = false;
+    this.sketch = null;
+    this.solid = null;
+    this.liveSession = session || null;
+
+    if (!session || !Array.isArray(session.points2D) || session.points2D.length < 3) {
+      this.mode = null;
+      this.group.visible = false;
+      this.previewMesh.visible = false;
+      if (this.badgeEl) this.badgeEl.hidden = true;
+      return;
+    }
+
+    let cx = 0;
+    let cy = 0;
+    for (const p of session.points2D) {
+      cx += p.x;
+      cy += p.y;
+    }
+    cx /= session.points2D.length;
+    cy /= session.points2D.length;
+
+    const normal = session.plane.normal.clone().normalize();
+    const isCut = session.mode === 'cut';
+    const offset = isCut ? 0 : session.height;
+    this.originWorld.copy(plane2DTo3D({ x: cx, y: cy }, session.plane)).addScaledVector(normal, offset);
+    this.normalWorld.copy(isCut ? normal.clone().negate() : normal);
+    this.mode = 'liveSession';
+    this.baseValue = isCut ? session.cutDepth : session.height;
+    this.currentValue = this.baseValue;
+    this.syncArrowTransform();
+    this.renderBadgeText();
+  }
+
   attachToSketch(sketch) {
     if (this.dragging) return;
     this.editing = false;
     this.solid = null;
+    this.liveSession = null;
     this.sketch = sketch || null;
     this.mode = sketch ? 'sketch' : null;
     if (this.badgeEl) this.badgeEl.hidden = true;
@@ -158,6 +197,7 @@ export class PushPullGizmo {
     if (this.editing && this.solid?.id === solid?.id) return;
     this.editing = false;
     this.sketch = null;
+    this.liveSession = null;
     this.solid = solid || null;
 
     const anchor = solid && solid.visible ? computeSolidPushPullAnchor(solid) : null;
@@ -187,9 +227,16 @@ export class PushPullGizmo {
   }
 
   renderBadgeText() {
-    if (!this.badgeEl || !this.solid || this.editing) return;
+    if (!this.badgeEl || (!this.solid && !this.liveSession) || this.editing) return;
     this.badgeEl.classList.remove('editing');
-    if (this.mode === 'autoSolid') {
+    if (this.mode === 'liveSession' && this.liveSession) {
+      const isCut = this.liveSession.mode === 'cut';
+      const val = this.dragging ? this.currentValue : (isCut ? this.liveSession.cutDepth : this.liveSession.height);
+      this.badgeEl.textContent = isCut ? `Cut: ${Math.abs(val).toFixed(1)} mm` : `${Math.abs(val).toFixed(1)} mm`;
+      this.badgeEl.classList.toggle('is-cut', isCut);
+      this.badgeEl.title = isCut ? 'Click to set cut depth (mm)' : 'Click to set height (mm)';
+      this.badgeEl.hidden = false;
+    } else if (this.mode === 'autoSolid') {
       const h = this.dragging ? this.currentValue : (this.solid.meta.height ?? 6);
       this.badgeEl.textContent = h < 0 ? `Cut: ${h.toFixed(1)} mm` : `${h.toFixed(1)} mm`;
       this.badgeEl.classList.toggle('is-cut', h < 0);
@@ -209,8 +256,9 @@ export class PushPullGizmo {
   }
 
   openEditor() {
-    if (!this.solid || !this.badgeEl) return;
+    if ((!this.solid && !this.liveSession) || !this.badgeEl) return;
     const solid = this.solid;
+    const session = this.liveSession;
     this.editing = true;
     this.badgeEl.classList.add('editing');
     this.badgeEl.innerHTML = '';
@@ -225,7 +273,14 @@ export class PushPullGizmo {
     input1.dataset.numpad = 'true';
 
     let input2 = null;
-    if (this.mode === 'autoSolid') {
+    if (this.mode === 'liveSession' && session) {
+      const isCut = session.mode === 'cut';
+      input1.id = 'pushpull-thickness-input';
+      input1.min = '0.5';
+      input1.dataset.label = isCut ? 'Cut Depth (mm)' : 'Height (mm)';
+      input1.value = String(Number((isCut ? session.cutDepth : session.height).toFixed(1)));
+      form.appendChild(input1);
+    } else if (this.mode === 'autoSolid') {
       input1.id = 'pushpull-thickness-input';
       input1.min = '-200';
       input1.dataset.allowNegative = 'true';
@@ -268,7 +323,9 @@ export class PushPullGizmo {
       const v1 = parseFloat(input1.value);
       const v2 = input2 ? parseFloat(input2.value) : null;
       this.editing = false;
-      if (this.mode === 'autoSolid' && Number.isFinite(v1) && Math.abs(v1) >= 0.5) {
+      if (this.mode === 'liveSession' && Number.isFinite(v1) && v1 >= 0.5) {
+        this.cb.onLiveSessionDepthCommit?.(v1);
+      } else if (this.mode === 'autoSolid' && Number.isFinite(v1) && Math.abs(v1) >= 0.5) {
         this.cb.onSolidThicknessCommit?.(solid, v1);
       } else if (this.mode === 'ribbon' && Number.isFinite(v1) && v1 >= 0.6 && Number.isFinite(v2) && v2 >= 0.6) {
         this.cb.onRibbonDimsCommit?.(solid, v1, v2);
@@ -305,7 +362,7 @@ export class PushPullGizmo {
   }
 
   onPointerDown(ndc) {
-    if (!this.group.visible || (!this.sketch && !this.solid)) return false;
+    if (!this.group.visible || (!this.sketch && !this.solid && !this.liveSession)) return false;
     this.raycaster.setFromCamera(ndc, this.camera);
     const hits = this.raycaster.intersectObjects(this.arrowMesh.children, false);
     if (hits.length === 0) return false;
@@ -322,7 +379,9 @@ export class PushPullGizmo {
 
     this.dragging = true;
     this.dragStartProj = new THREE.Vector3().subVectors(hitPt, this.originWorld).dot(this.normalWorld);
-    if (this.mode === 'autoSolid') {
+    if (this.mode === 'liveSession' && this.liveSession) {
+      this.baseValue = this.liveSession.mode === 'cut' ? this.liveSession.cutDepth : this.liveSession.height;
+    } else if (this.mode === 'autoSolid') {
       this.baseValue = this.solid.meta.height ?? 6;
     } else if (this.mode === 'ribbon') {
       this.baseValue = this.solid.meta.thickness ?? 4;
@@ -359,6 +418,12 @@ export class PushPullGizmo {
       } else {
         this.previewMesh.visible = false;
       }
+      return true;
+    }
+
+    if (this.mode === 'liveSession' && this.liveSession) {
+      this.currentValue = Math.max(0.5, Math.round((this.baseValue + delta) * 2) / 2);
+      this.renderBadgeText();
       return true;
     }
 
@@ -399,7 +464,9 @@ export class PushPullGizmo {
     this.previewMesh.visible = false;
 
     const val = this.currentValue;
-    if (this.mode === 'sketch' && this.sketch && Math.abs(val) >= 1) {
+    if (this.mode === 'liveSession' && this.liveSession && val >= 0.5 && Math.abs(val - this.baseValue) >= 0.25) {
+      this.cb.onLiveSessionDepthCommit?.(val);
+    } else if (this.mode === 'sketch' && this.sketch && Math.abs(val) >= 1) {
       const sk = this.sketch;
       this.currentValue = 0;
       this.cb.onCommit?.(sk, val);

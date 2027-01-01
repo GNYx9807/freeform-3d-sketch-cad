@@ -90,11 +90,13 @@ export class SketchReticle {
 
     const showRing = options.showRing !== false;
     const anchorKind = options.anchorKind || 'plane';
-    const ringColor = anchorKind === 'surface'
-      ? 0xf59e0b
+    const ringColor = anchorKind === 'corner'
+      ? 0x22c55e
       : anchorKind === 'edge' || anchorKind === 'curve'
-        ? 0x34d399
-        : 0x38bdf8;
+        ? 0x22d3ee
+        : anchorKind === 'surface'
+          ? 0x60a5fa
+          : 0x38bdf8;
     this.ringMesh.material.color.setHex(ringColor);
     this.group.visible = true;
     this.reticleNode.visible = showRing;

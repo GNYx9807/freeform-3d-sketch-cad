@@ -220,7 +220,7 @@ export class WorkplaneManager {
     const u = new THREE.Vector3().crossVectors(ref, n).normalize();
     const v = new THREE.Vector3().crossVectors(n, u).normalize();
     this.surfaceLock = {
-      origin: hitPoint.clone().addScaledVector(n, 0.05),
+      origin: hitPoint.clone(),
       uAxis: u,
       vAxis: v,
       normal: n,

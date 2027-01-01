@@ -7,7 +7,7 @@ import { createTubeGeometry, createRibbonGeometry } from './geometry/tube.js';
 import { sliceSolidWithCurve } from './modeling/sliceTool.js';
 import { computeCalibrationScaleFactor } from './scene/referenceImage.js';
 import { createLoftGeometry } from './geometry/loft.js';
-import { performBoolean } from './geometry/boolean.js';
+import { performBoolean, evaluateLiveBooleanMode } from './geometry/boolean.js';
 import { createMirroredGeometry, getActiveMirrorCombos } from './geometry/mirror.js';
 import { analyzeManifold, plane2DTo3D } from './geometry/manifold.js';
 import { createShellGeometry } from './geometry/shell.js';
@@ -76,6 +76,8 @@ async function clearAllPersistence() {
 class SketchCADApp {
   constructor() {
     this.state = new AppState();
+    this.nextColorIndex = 0;
+    this.liveBoolSession = null;
     const canvas = document.getElementById('viewport');
 
     this.ui = new UIController(this);
@@ -88,6 +90,7 @@ class SketchCADApp {
       onSolidPushPullCommit: (solid, height) => this.updateAutoSolidHeight(solid, height),
       onSolidThicknessCommit: (solid, height) => this.updateAutoSolidHeight(solid, height),
       onRibbonDimsCommit: (solid, w, t) => this.updateRibbonDimensions(solid, w, t),
+      onLiveSessionDepthCommit: (val) => this.updateLiveBooleanDepth(val),
       onTransformChange: () => this.syncFromTransformGizmo(),
       onTransformCommit: () => {
         this.state.pushHistory();
@@ -112,7 +115,13 @@ class SketchCADApp {
     this.inputRouter = new InputRouter(canvas, this.sceneMgr.camera, this.sceneMgr.controls, this.sceneMgr.workplane, {
       getState: () => this.state,
       getSolidMeshes: () => this.sceneMgr.getVisibleSolidMeshes(),
-      onHandlePointerDown: (ndc) => this.sceneMgr.pushPull.onPointerDown(ndc),
+      onHandlePointerDown: (ndc) => {
+        // In Cut pen mode (when not adjusting an active Cut session), let strokes draw freely over solid centers
+        if (this.state.tool === 'sketch' && this.state.penMode === 'cut' && !this.liveBoolSession) {
+          return false;
+        }
+        return this.sceneMgr.pushPull.onPointerDown(ndc);
+      },
       onHandlePointerMove: (ndc) => this.sceneMgr.pushPull.onPointerMove(ndc),
       onHandlePointerUp: () => this.sceneMgr.pushPull.onPointerUp(),
       onSurfaceLockChange: (locked) => {
@@ -143,8 +152,12 @@ class SketchCADApp {
         this.sceneMgr.reticle.update(worldPt, planeNormal, typeof opts === 'boolean' ? { showRing: opts } : opts);
         this.sceneMgr.requestRender();
       },
+      onHoverFeatureEdge: (aWorld, bWorld) => {
+        this.sceneMgr.setHoveredFeatureEdge(aWorld, bWorld);
+      },
       onHoverLeave: () => {
         this.sceneMgr.reticle.hide();
+        this.sceneMgr.setHoveredFeatureEdge(null, null);
         this.sceneMgr.requestRender();
       },
       onStrokeDrawingStateChange: (isDrawing) => {
@@ -159,6 +172,8 @@ class SketchCADApp {
         this.ui.syncHeader(this.state, this.sceneMgr.workplane.getActivePlane().label, false);
       },
       onStrokeStart: (hitPt, plane) => {
+        if (this.liveBoolSession) this.commitLiveBooleanSession();
+        this.sceneMgr.setHoveredFeatureEdge(null, null);
         this.sceneMgr.updateLiveStroke([this.sceneMgr.workplane.projectPointTo2D(hitPt, plane)], plane, this.state.mirror.x);
       },
       onStrokeUpdate: (pts2D, plane, clientX, clientY) => {
@@ -204,8 +219,12 @@ class SketchCADApp {
         }
         const hit = this.sceneMgr.pickObject(ndc);
         if (hit) {
+          if (this.liveBoolSession && hit.id !== this.liveBoolSession.hostId && hit.id !== this.liveBoolSession.childId) {
+            this.commitLiveBooleanSession();
+          }
           this.selectSingle(hit.id, event.shiftKey || event.metaKey || event.ctrlKey);
         } else if (!event.shiftKey) {
+          if (this.liveBoolSession) this.commitLiveBooleanSession();
           this.state.selectedIds = [];
           this.refreshUI();
         }
@@ -332,6 +351,11 @@ class SketchCADApp {
   }
 
   async resetNewScene() {
+    if (this.liveBoolSession) {
+      this.liveBoolSession.hostBaseGeo?.dispose();
+      this.liveBoolSession = null;
+      this.syncBooleanModeBar();
+    }
     for (const s of this.state.solids.values()) s.geometry.dispose();
     this.state.sketches.clear();
     this.state.solids.clear();
@@ -404,6 +428,27 @@ class SketchCADApp {
       ? smoothOrganicStroke(rawPts2D, { autoClose: penMode !== 'ribbon' })
       : autoCleanSketch(rawPts2D, { snapStrength: 1.0 });
 
+    // Instant 3D Mode 0: Cut (Instant Hole / Recess on an existing solid)
+    if (penMode === 'cut') {
+      const pts = result.cleanPoints || result.points;
+      const bb = pts.length >= 2 ? boundingBox2D(pts) : { width: 0, height: 0 };
+      if (!result.closed || pts.length < 3 || bb.width <= 1.5 || bb.height <= 1.5) {
+        this.ui.showToast('Draw a closed outline on a solid to cut a hole or recess.', 3200);
+        return;
+      }
+      if (hasSelfIntersection2D(pts, true)) {
+        this.ui.showToast('Outline crosses itself — draw a simple closed loop or switch to Ribbon mode.', 4500);
+        return;
+      }
+      const host = this.findHostSolidForStroke(snapInfo?.hostSolidId, pts, plane);
+      if (!host) {
+        this.ui.showToast('Draw on an existing solid to cut a hole or recess.', 3500);
+        return;
+      }
+      this.startLiveBooleanSession(host, pts, plane, 'cut');
+      return;
+    }
+
     // Instant 3D Mode 1: Solid (Auto-Solid)
     if (penMode === 'solid') {
       const pts = result.cleanPoints || result.points;
@@ -413,6 +458,12 @@ class SketchCADApp {
         // and corner micro-jitter never trigger false positives.
         if (hasSelfIntersection2D(pts, true)) {
           this.ui.showToast('Outline crosses itself — draw a simple closed loop or switch to Ribbon mode.', 4500);
+          return;
+        }
+        // If drawn on an existing solid surface/edge, start a Live Add | Cut | Separate session!
+        const host = snapInfo?.hostSolidId ? this.state.solids.get(snapInfo.hostSolidId) : null;
+        if (host && host.visible && !this.state.mirror.x && !this.state.mirror.y && !this.state.mirror.z) {
+          this.startLiveBooleanSession(host, pts, plane, 'separate');
           return;
         }
         try {
@@ -563,8 +614,189 @@ class SketchCADApp {
   }
 
   setPenMode(mode) {
-    this.state.penMode = ['solid', 'ribbon', 'wire'].includes(mode) ? mode : 'solid';
+    this.state.penMode = ['solid', 'ribbon', 'cut', 'wire'].includes(mode) ? mode : 'solid';
     this.state.tool = 'sketch';
+    this.refreshUI();
+  }
+
+  findHostSolidForStroke(preferredId, pts2D, plane) {
+    if (preferredId && this.state.solids.has(preferredId)) {
+      const s = this.state.solids.get(preferredId);
+      if (s && s.visible) return s;
+    }
+    // Check if stroke center projected along -plane.normal intersects any visible solid
+    let cx = 0;
+    let cy = 0;
+    for (const p of pts2D) {
+      cx += p.x;
+      cy += p.y;
+    }
+    cx /= Math.max(1, pts2D.length);
+    cy /= Math.max(1, pts2D.length);
+    const center3D = plane2DTo3D({ x: cx, y: cy }, plane);
+    const normal = plane.normal.clone().normalize();
+    const ray = new THREE.Raycaster(center3D.clone().addScaledVector(normal, 200), normal.clone().negate());
+    const meshes = this.sceneMgr.getVisibleSolidMeshes();
+    const hits = ray.intersectObjects(meshes, false);
+    if (hits.length > 0 && hits[0].object?.userData?.id) {
+      return this.state.solids.get(hits[0].object.userData.id) || null;
+    }
+    return null;
+  }
+
+  syncBooleanModeBar() {
+    const bar = document.getElementById('boolean-mode-bar');
+    if (!bar) return;
+    if (!this.liveBoolSession) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    bar.querySelectorAll('[data-bool-mode]').forEach((b) => {
+      b.setAttribute('aria-pressed', String(b.dataset.boolMode === this.liveBoolSession.mode));
+    });
+  }
+
+  startLiveBooleanSession(host, pts2D, plane, initialMode = 'separate') {
+    if (this.liveBoolSession) this.commitLiveBooleanSession();
+
+    host.geometry.computeBoundingBox();
+    const hostSize = host.geometry.boundingBox.getSize(new THREE.Vector3());
+    const maxDim = Math.max(hostSize.x * host.scale.x, hostSize.y * host.scale.y, hostSize.z * host.scale.z, 10);
+    const matHost = new THREE.Matrix4().compose(
+      host.position,
+      new THREE.Quaternion().setFromEuler(host.rotation),
+      host.scale
+    );
+    const bakedBase = host.geometry.clone();
+    bakedBase.applyMatrix4(matHost);
+
+    this.liveBoolSession = {
+      hostId: host.id,
+      hostBaseGeo: bakedBase,
+      childId: null,
+      points2D: pts2D.map((p) => ({ x: p.x, y: p.y })),
+      plane: {
+        origin: plane.origin.clone(),
+        uAxis: plane.uAxis.clone(),
+        vAxis: plane.vAxis.clone(),
+        normal: plane.normal.clone(),
+        label: plane.label || 'Surface',
+      },
+      height: this.state.defaultSolidHeight || 6,
+      cutDepth: Math.round((maxDim + 4) * 10) / 10,
+      mode: initialMode,
+    };
+
+    const applied = this.applyLiveBooleanSession(initialMode);
+    if (!applied) {
+      this.liveBoolSession.hostBaseGeo.dispose();
+      this.liveBoolSession = null;
+      this.syncBooleanModeBar();
+      return false;
+    }
+    this.syncBooleanModeBar();
+    return true;
+  }
+
+  applyLiveBooleanSession(targetMode) {
+    const sess = this.liveBoolSession;
+    if (!sess) return false;
+    const host = this.state.solids.get(sess.hostId);
+    if (!host) {
+      this.commitLiveBooleanSession();
+      return false;
+    }
+
+    const res = evaluateLiveBooleanMode({
+      hostBaseGeo: sess.hostBaseGeo,
+      hostMatrix: null,
+      points2D: sess.points2D,
+      plane: sess.plane,
+      height: sess.height,
+      cutDepth: sess.cutDepth,
+      mode: targetMode,
+    });
+
+    if (!res.ok) {
+      this.ui.showToast(res.reason || 'Operation reverted to keep your model printable.', 4500);
+      return false;
+    }
+
+    sess.mode = targetMode;
+
+    if (targetMode === 'separate') {
+      // Restore host to clean base geometry and create/update independent child solid
+      host.geometry.dispose();
+      host.geometry = res.hostGeo;
+      host.position.set(0, 0, 0);
+      host.rotation.set(0, 0, 0);
+      host.scale.set(1, 1, 1);
+
+      const meta = {
+        sourceType: 'autoSolid',
+        height: sess.height,
+        bevel: 0,
+        points2D: sess.points2D,
+        plane: serializePlane(sess.plane),
+        hostSolidId: host.id,
+      };
+      let child = sess.childId ? this.state.solids.get(sess.childId) : null;
+      if (child) {
+        child.geometry.dispose();
+        child.geometry = res.childGeo;
+        child.meta = meta;
+      } else {
+        child = this.createSolidRecord(`Solid ${this.state.solids.size + 1}`, 'extrude', res.childGeo, meta);
+        this.state.solids.set(child.id, child);
+        sess.childId = child.id;
+      }
+      this.state.selectedIds = [child.id];
+      this.refreshUI();
+      this.syncBooleanModeBar();
+      this.ui.showToast(`Separate solid (${sess.height} mm) — switch Add / Cut / Separate anytime.`);
+      return true;
+    }
+
+    // 'add' or 'cut': remove temporary child if any, apply mergedGeo to host
+    if (sess.childId && this.state.solids.has(sess.childId)) {
+      this.state.solids.get(sess.childId).geometry.dispose();
+      this.state.solids.delete(sess.childId);
+      sess.childId = null;
+    }
+    host.geometry.dispose();
+    host.geometry = res.mergedGeo;
+    host.position.set(0, 0, 0);
+    host.rotation.set(0, 0, 0);
+    host.scale.set(1, 1, 1);
+    this.state.selectedIds = [host.id];
+    this.refreshUI();
+    this.syncBooleanModeBar();
+    this.ui.showToast(targetMode === 'cut' ? `Cut applied (${sess.cutDepth} mm deep).` : `Merged into solid (+${sess.height} mm).`);
+    return true;
+  }
+
+  switchLiveBooleanMode(nextMode) {
+    if (!this.liveBoolSession) return false;
+    return this.applyLiveBooleanSession(nextMode);
+  }
+
+  updateLiveBooleanDepth(val) {
+    if (!this.liveBoolSession || !Number.isFinite(val) || val < 0.5) return false;
+    if (this.liveBoolSession.mode === 'cut') {
+      this.liveBoolSession.cutDepth = Math.round(val * 10) / 10;
+    } else {
+      this.liveBoolSession.height = Math.round(val * 10) / 10;
+    }
+    return this.applyLiveBooleanSession(this.liveBoolSession.mode);
+  }
+
+  commitLiveBooleanSession() {
+    if (!this.liveBoolSession) return;
+    this.liveBoolSession.hostBaseGeo?.dispose();
+    this.liveBoolSession = null;
+    this.syncBooleanModeBar();
+    this.state.pushHistory();
     this.refreshUI();
   }
 
@@ -768,6 +1000,7 @@ class SketchCADApp {
       kind,
       geometry,
       meta,
+      colorIndex: this.nextColorIndex++,
       position: new THREE.Vector3(0, 0, 0),
       rotation: new THREE.Euler(0, 0, 0),
       scale: new THREE.Vector3(1, 1, 1),
@@ -1198,19 +1431,26 @@ class SketchCADApp {
     }
   }
 
-  shellSolid(solid, wallThicknessMm = 2.5, openFace = 'top') {
+  shellSolid(solid, wallThicknessMm = 2.0, openFace = 'top') {
     if (!solid) return;
+    if (this.liveBoolSession) this.commitLiveBooleanSession();
     try {
       const geo = createShellGeometry(solid.geometry, { wallThicknessMm, openFace });
+      const check = analyzeManifold(geo);
+      if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+        geo.dispose();
+        this.ui.showToast('Operation created open edges and was reverted to keep your model printable. Try a thinner wall.', 4500);
+        return;
+      }
       solid.geometry.dispose();
       solid.geometry = geo;
       solid.kind = 'shell';
       solid.meta = { ...solid.meta, wallThicknessMm, openFace };
       this.state.pushHistory();
       this.refreshUI();
-      this.ui.showToast(`Shelled solid (${wallThicknessMm} mm wall, open: ${openFace}).`);
+      this.ui.showToast(`Hollowed solid (${wallThicknessMm} mm wall, open: ${openFace}).`);
     } catch (err) {
-      this.ui.showToast(`Shell failed: ${err.message}`);
+      this.ui.showToast(`Hollow failed: ${err.message}`);
     }
   }
 
@@ -1889,7 +2129,7 @@ class SketchCADApp {
       this.state.transformMode,
       this.state.tool
     );
-    this.sceneMgr.syncPushPullHandle(this.state.sketches, this.state.solids, this.state.selectedIds);
+    this.sceneMgr.syncPushPullHandle(this.state.sketches, this.state.solids, this.state.selectedIds, this.liveBoolSession);
     this.updateMetrics();
   }
 

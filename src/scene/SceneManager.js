@@ -122,6 +122,7 @@ export class SceneManager {
       onSolidPushPullCommit: (solid, height) => this.cb.onSolidPushPullCommit?.(solid, height),
       onSolidThicknessCommit: (solid, height) => this.cb.onSolidThicknessCommit?.(solid, height),
       onRibbonDimsCommit: (solid, w, t) => this.cb.onRibbonDimsCommit?.(solid, w, t),
+      onLiveSessionDepthCommit: (val) => this.cb.onLiveSessionDepthCommit?.(val),
     });
     this.measureTool = new MeasureTool(this.scene, this.camera, document.getElementById('measure-label'));
     this.liveDim = new LiveDimensionOverlay(this.camera, canvas, {
@@ -173,6 +174,19 @@ export class SceneManager {
     this.previewMirrorLine.visible = false;
     this.previewMirrorLine.frustumCulled = false;
     this.scene.add(this.previewMirrorLine);
+
+    // Pre-allocated 2-vertex cyan highlight line for snapped true outer feature edges
+    const hovEdgeGeo = new THREE.BufferGeometry();
+    hovEdgeGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+    const hovEdgeMat = new THREE.LineBasicMaterial({ color: 0x22d3ee, depthTest: false, transparent: true, opacity: 0.95 });
+    this.hoveredEdgeLine = new THREE.Line(hovEdgeGeo, hovEdgeMat);
+    this.hoveredEdgeLine.visible = false;
+    this.hoveredEdgeLine.renderOrder = 992;
+    this.scene.add(this.hoveredEdgeLine);
+
+    // Shared crisp feature-edge material for solid outlines (15° threshold)
+    this.solidEdgeMat = new THREE.LineBasicMaterial({ color: 0x0f172a, transparent: true, opacity: 0.55 });
+    this.solidEdgeSelMat = new THREE.LineBasicMaterial({ color: 0x93c5fd, transparent: true, opacity: 0.85 });
 
     // Resize handling
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -392,6 +406,38 @@ export class SceneManager {
     this.requestRender();
   }
 
+  setHoveredFeatureEdge(aWorld, bWorld) {
+    if (!this.hoveredEdgeLine) return;
+    if (!aWorld || !bWorld) {
+      if (this.hoveredEdgeLine.visible) {
+        this.hoveredEdgeLine.visible = false;
+        this.requestRender();
+      }
+      return;
+    }
+    const attr = this.hoveredEdgeLine.geometry.getAttribute('position');
+    attr.setXYZ(0, aWorld.x, aWorld.y, aWorld.z);
+    attr.setXYZ(1, bWorld.x, bWorld.y, bWorld.z);
+    attr.needsUpdate = true;
+    this.hoveredEdgeLine.visible = true;
+    this.requestRender();
+  }
+
+  attachFeatureEdgeOutline(mesh, geometry, isSelected) {
+    if (mesh.userData.edgeOutline) {
+      mesh.remove(mesh.userData.edgeOutline);
+      mesh.userData.edgeOutline.geometry?.dispose();
+      mesh.userData.edgeOutline = null;
+    }
+    try {
+      const edgeGeo = new THREE.EdgesGeometry(geometry, 15);
+      const outline = new THREE.LineSegments(edgeGeo, isSelected ? this.solidEdgeSelMat : this.solidEdgeMat);
+      outline.raycast = () => {}; // Never interfere with raycasting
+      mesh.add(outline);
+      mesh.userData.edgeOutline = outline;
+    } catch {}
+  }
+
   syncSolids(solidsMap, selectedIds, materialMode, transformMode, tool) {
     const alive = new Set();
     for (const [id, solid] of solidsMap.entries()) {
@@ -400,8 +446,9 @@ export class SceneManager {
       const isSelected = selectedIds.includes(id);
 
       if (!mesh) {
-        mesh = new THREE.Mesh(solid.geometry, getSolidMaterial(materialMode, isSelected));
+        mesh = new THREE.Mesh(solid.geometry, getSolidMaterial(materialMode, isSelected, solid.colorIndex));
         mesh.userData = { id, kind: 'solid', name: solid.name };
+        this.attachFeatureEdgeOutline(mesh, solid.geometry, isSelected);
         this.solidMeshes.set(id, mesh);
         this.solidsGroup.add(mesh);
       } else {
@@ -409,10 +456,16 @@ export class SceneManager {
         if (mesh.geometry !== solid.geometry) {
           mesh.geometry.dispose?.();
           mesh.geometry = solid.geometry;
+          this.attachFeatureEdgeOutline(mesh, solid.geometry, isSelected);
+        } else if (mesh.userData.edgeOutline) {
+          mesh.userData.edgeOutline.material = isSelected ? this.solidEdgeSelMat : this.solidEdgeMat;
         }
-        mesh.material = getSolidMaterial(materialMode, isSelected);
+        mesh.material = getSolidMaterial(materialMode, isSelected, solid.colorIndex);
       }
 
+      if (mesh.userData.edgeOutline) {
+        mesh.userData.edgeOutline.visible = materialMode !== 'wireframe';
+      }
       mesh.position.copy(solid.position);
       mesh.rotation.copy(solid.rotation);
       mesh.scale.copy(solid.scale);
@@ -423,6 +476,11 @@ export class SceneManager {
       if (!alive.has(id)) {
         if (this.transformControls.object === mesh) {
           this.transformControls.detach();
+        }
+        if (mesh.userData.edgeOutline) {
+          mesh.remove(mesh.userData.edgeOutline);
+          mesh.userData.edgeOutline.geometry?.dispose();
+          mesh.userData.edgeOutline = null;
         }
         this.solidsGroup.remove(mesh);
         mesh.geometry?.dispose?.();
@@ -446,7 +504,12 @@ export class SceneManager {
     this.requestRender();
   }
 
-  syncPushPullHandle(sketchesMap, solidsMap, selectedIds) {
+  syncPushPullHandle(sketchesMap, solidsMap, selectedIds, liveBoolSession = null) {
+    if (liveBoolSession) {
+      this.liveDim.attachToSketch(null);
+      this.pushPull.attachToLiveSession(liveBoolSession);
+      return;
+    }
     if (selectedIds.length === 1 && sketchesMap.has(selectedIds[0])) {
       const sk = sketchesMap.get(selectedIds[0]);
       this.pushPull.attachToSketch(sk.is3DPolyline ? null : sk);
@@ -623,6 +686,10 @@ export class SceneManager {
     this.previewLine?.material?.dispose();
     this.previewMirrorLine?.geometry?.dispose();
     this.previewMirrorLine?.material?.dispose();
+    this.hoveredEdgeLine?.geometry?.dispose();
+    this.hoveredEdgeLine?.material?.dispose();
+    this.solidEdgeMat?.dispose();
+    this.solidEdgeSelMat?.dispose();
     this.pushPull?.dispose?.();
     this.reticle?.dispose?.();
     this.refImage?.clear?.();

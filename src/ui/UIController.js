@@ -257,6 +257,13 @@ export class UIController {
     document.getElementById('btn-slice-keep-both')?.addEventListener('click', () => this.app.resolvePendingSlice('keepBoth'));
     document.getElementById('btn-slice-cancel')?.addEventListener('click', () => this.app.resolvePendingSlice('cancel'));
 
+    // Live Add | Cut | Separate boolean mode bar
+    document.querySelectorAll('[data-bool-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.app.switchLiveBooleanMode(btn.dataset.boolMode);
+      });
+    });
+
     const stage = document.querySelector('.viewport-stage');
     const dropOverlay = document.getElementById('drop-overlay');
     let dragDepth = 0;
@@ -919,12 +926,30 @@ export class UIController {
     hr.className = 'inspector-divider';
     this.inspectorContent.appendChild(hr);
 
-    // Shell / Hollow controls
-    let wallMm = 2.5;
+    // One-Tap Hollow (Shell) shortcut right in main solid properties (not buried in Advanced)
+    let wallMm = 2.0;
     let openFace = 'top';
+    const quickHollowRow = document.createElement('div');
+    quickHollowRow.className = 'action-stack';
+    const hollowBtn = document.createElement('button');
+    hollowBtn.type = 'button';
+    hollowBtn.id = 'btn-one-tap-hollow';
+    hollowBtn.className = 'primary-action';
+    hollowBtn.textContent = 'Hollow (2.0 mm)';
+    hollowBtn.title = 'Hollow out solid into a watertight shell';
+    hollowBtn.addEventListener('click', () => this.app.shellSolid(solid, wallMm, openFace));
+
+    const bedBtn = document.createElement('button');
+    bedBtn.type = 'button';
+    bedBtn.textContent = 'Drop to Bed';
+    bedBtn.addEventListener('click', () => this.app.dropSelectedToBed());
+    quickHollowRow.append(hollowBtn, bedBtn);
+    this.inspectorContent.appendChild(quickHollowRow);
+
     this.inspectorContent.appendChild(
       this.makeNumberRow('Wall (mm)', wallMm, 0.4, 25, 0.5, (v) => {
         wallMm = v;
+        hollowBtn.textContent = `Hollow (${v.toFixed(1)} mm)`;
       }, false)
     );
     const faceRow = document.createElement('div');
@@ -946,21 +971,6 @@ export class UIController {
     });
     faceRow.append(faceLabel, faceSelect);
     this.inspectorContent.appendChild(faceRow);
-
-    const solidActions = document.createElement('div');
-    solidActions.className = 'action-stack';
-    const shellBtn = document.createElement('button');
-    shellBtn.type = 'button';
-    shellBtn.className = 'primary-action';
-    shellBtn.textContent = 'Apply Shell';
-    shellBtn.addEventListener('click', () => this.app.shellSolid(solid, wallMm, openFace));
-
-    const bedBtn = document.createElement('button');
-    bedBtn.type = 'button';
-    bedBtn.textContent = 'Drop to Bed';
-    bedBtn.addEventListener('click', () => this.app.dropSelectedToBed());
-    solidActions.append(shellBtn, bedBtn);
-    this.inspectorContent.appendChild(solidActions);
 
     const solidActions2 = document.createElement('div');
     solidActions2.className = 'action-stack';

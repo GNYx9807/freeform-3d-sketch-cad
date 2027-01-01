@@ -213,7 +213,15 @@
         <div id="pen-mode-bar" class="pen-mode-bar" role="group" aria-label="Pen draw mode">
           <button type="button" class="pill-btn" data-pen-mode="solid" aria-pressed="true" title="Auto-Solid: closed shape becomes instant 3D solid">Solid</button>
           <button type="button" class="pill-btn" data-pen-mode="ribbon" aria-pressed="false" title="Ribbon: open or closed 3D strip/frame">Ribbon</button>
+          <button type="button" class="pill-btn pen-cut-btn" data-pen-mode="cut" aria-pressed="false" title="Instant Cut: draw on a solid to carve a hole or recess">Cut</button>
           <button type="button" class="pill-btn" id="btn-pen-ref-image" title="Trace Photo">Photo</button>
+        </div>
+
+        <!-- Live Add | Cut | Separate bar shown when sketching on an existing solid -->
+        <div id="boolean-mode-bar" class="context-bar boolean-mode-bar" role="group" aria-label="Boolean mode" hidden>
+          <button type="button" class="ctx-btn" data-bool-mode="add" aria-pressed="false" title="Merge into host solid (Union)">Add</button>
+          <button type="button" class="ctx-btn danger" data-bool-mode="cut" aria-pressed="false" title="Carve hole or recess into host solid (Subtract)">Cut</button>
+          <button type="button" class="ctx-btn primary-action" data-bool-mode="separate" aria-pressed="true" title="Keep as independent solid flush with surface">Separate</button>
         </div>
 
         <!-- Knife Slice action bar shown after a cut -->

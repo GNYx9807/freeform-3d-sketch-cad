@@ -45,8 +45,18 @@ function createOverhangShader(selected = false) {
   });
 }
 
-export function getSolidMaterial(mode = 'cad', selected = false) {
-  const key = `${mode}_${selected ? 'sel' : 'norm'}`;
+const SOLID_PALETTE = [
+  0x647896, // slate blue
+  0x5b8a8a, // muted teal
+  0x7c7299, // soft indigo
+  0x8b7e66, // warm taupe
+  0x5c8570, // sage green
+  0x8c6d73, // dusty rose
+];
+
+export function getSolidMaterial(mode = 'cad', selected = false, colorIndex = 0) {
+  const idx = Math.abs(Math.floor(colorIndex || 0)) % SOLID_PALETTE.length;
+  const key = `${mode}_${selected ? 'sel' : 'norm'}_${mode === 'cad' ? idx : 0}`;
   if (cache.has(key)) return cache.get(key);
 
   let mat;
@@ -66,9 +76,9 @@ export function getSolidMaterial(mode = 'cad', selected = false) {
     mat = createOverhangShader(selected);
   } else {
     mat = new THREE.MeshStandardMaterial({
-      color: selected ? 0x60a5fa : 0x647896,
-      roughness: 0.36,
-      metalness: 0.22,
+      color: selected ? 0x60a5fa : SOLID_PALETTE[idx],
+      roughness: 0.42,
+      metalness: 0.16,
       emissive: selected ? 0x0c2d5c : 0x000000,
     });
   }
