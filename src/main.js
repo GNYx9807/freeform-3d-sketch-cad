@@ -409,7 +409,9 @@ class SketchCADApp {
       const pts = result.cleanPoints || result.points;
       const bb = pts.length >= 2 ? boundingBox2D(pts) : { width: 0, height: 0 };
       if (result.closed && pts.length >= 3 && bb.width > 1.5 && bb.height > 1.5) {
-        if (hasSelfIntersection2D(rawPts2D, true) || hasSelfIntersection2D(pts, true)) {
+        // Check self-intersection ONLY on the cleaned/trimmed contour so natural pen overshoot
+        // and corner micro-jitter never trigger false positives.
+        if (hasSelfIntersection2D(pts, true)) {
           this.ui.showToast('Outline crosses itself — draw a simple closed loop or switch to Ribbon mode.', 4500);
           return;
         }

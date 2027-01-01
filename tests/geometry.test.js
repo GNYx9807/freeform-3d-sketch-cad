@@ -1247,3 +1247,69 @@ test('Export print-readiness guard flags open edges and passes watertight solids
   assert.ok(badCheck.openEdges > 0);
   openPlane.dispose();
 });
+
+test('Closing overshoot rectangle trims tail cleanly and produces watertight solid', () => {
+  // Hand-drawn 40x30 rectangle where the closing stroke overshoots the start edge by 5 mm
+  const overshotRect = [
+    { x: -5, y: 0 },
+    { x: 0, y: 0 },
+    { x: 20, y: 0 },
+    { x: 40, y: 0 },
+    { x: 40, y: 15 },
+    { x: 40, y: 30 },
+    { x: 20, y: 30 },
+    { x: 0, y: 30 },
+    { x: 0, y: 15 },
+    { x: 0, y: 0 },
+    { x: 0, y: -5 }, // 5 mm overshoot past the first edge!
+  ];
+  const res = smoothOrganicStroke(overshotRect, { autoClose: true });
+  assert.equal(res.closed, true);
+  assert.equal(hasSelfIntersection2D(res.cleanPoints, true), false, 'Trimmed overshot rectangle must not self-intersect');
+
+  const geo = createExtrudeGeometry(res.cleanPoints, XZ_PLANE, { height: 6, bevel: 0 });
+  const a = analyzeManifold(geo);
+  assert.equal(a.openEdges, 0, 'Extruded trimmed rectangle must be watertight');
+  assert.equal(a.nonManifoldEdges, 0);
+  assert.ok(a.volumeCm3 > 4, `Expected meaningful volume, got ${a.volumeCm3}`);
+});
+
+test('Corner jitter / backtrack rectangle cleans up and produces watertight solid', () => {
+  // Rectangle with a 1-2 mm stylus backtrack jitter spike at the top-right corner
+  const jitterRect = [
+    { x: 0, y: 0 },
+    { x: 20, y: 0 },
+    { x: 40, y: 0 },
+    { x: 38.5, y: 1.2 }, // tiny corner backtrack
+    { x: 40.3, y: 0.4 }, // tiny micro-loop
+    { x: 40, y: 15 },
+    { x: 40, y: 30 },
+    { x: 20, y: 30 },
+    { x: 0, y: 30 },
+    { x: 0, y: 15 },
+    { x: 0.8, y: 1.0 },
+  ];
+  const res = smoothOrganicStroke(jitterRect, { autoClose: true });
+  assert.equal(res.closed, true);
+  assert.equal(hasSelfIntersection2D(res.cleanPoints, true), false, 'Corner jitter rectangle must not self-intersect');
+
+  const geo = createExtrudeGeometry(res.cleanPoints, XZ_PLANE, { height: 6, bevel: 0 });
+  const a = analyzeManifold(geo);
+  assert.equal(a.openEdges, 0, 'Extruded jitter rectangle must be watertight');
+  assert.equal(a.nonManifoldEdges, 0);
+  assert.ok(a.volumeCm3 > 4);
+});
+
+test('True figure-8 stroke is still caught and rejected after organic smoothing', () => {
+  const fig8 = [];
+  for (let i = 0; i <= 24; i++) {
+    const t = (i / 24) * Math.PI * 2;
+    fig8.push({ x: Math.sin(t) * 25, y: Math.sin(t * 2) * 18 });
+  }
+  const res = smoothOrganicStroke(fig8, { autoClose: true });
+  assert.equal(hasSelfIntersection2D(res.cleanPoints, true), true, 'True figure-8 must still be detected');
+  assert.throws(
+    () => createExtrudeGeometry(res.cleanPoints, XZ_PLANE, { height: 6 }),
+    /Outline crosses itself/
+  );
+});

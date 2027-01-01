@@ -673,12 +673,116 @@ function rdpSimplify(pts, epsilon) {
   return [{ x: start.x, y: start.y }, { x: end.x, y: end.y }];
 }
 
+function segmentIntersectionPoint2D(a, b, c, d, eps = 1e-6) {
+  const s1x = b.x - a.x;
+  const s1y = b.y - a.y;
+  const s2x = d.x - c.x;
+  const s2y = d.y - c.y;
+  const denom = -s2x * s1y + s1x * s2y;
+  if (Math.abs(denom) < eps) return null;
+
+  const s = (-s1y * (a.x - c.x) + s1x * (a.y - c.y)) / denom;
+  const t = (s2x * (a.y - c.y) - s2y * (a.x - c.x)) / denom;
+  if (s >= 0 && s <= 1 && t >= 0 && t <= 1) {
+    return { x: a.x + t * s1x, y: a.y + t * s1y };
+  }
+  return null;
+}
+
+/**
+ * If the last ~25% of a freehand closed stroke crosses the first ~25% (natural pen overshoot),
+ * trims both overshoot tails and uses the crossing point as the clean closing vertex.
+ */
+export function trimOvershootTails2D(pts) {
+  if (!pts || pts.length < 6) return pts;
+  const n = pts.length;
+  const segCount = n - 1;
+  const firstEnd = Math.max(1, Math.ceil(segCount * 0.25));
+  const lastStart = Math.max(firstEnd + 1, Math.floor(segCount * 0.75));
+
+  let best = null;
+  let bestArea = -1;
+
+  for (let i = 0; i < firstEnd; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    for (let j = Math.max(i + 2, lastStart); j < segCount; j++) {
+      const c = pts[j];
+      const d = pts[j + 1];
+      const hit = segmentIntersectionPoint2D(a, b, c, d);
+      if (!hit) continue;
+
+      const candidate = [hit, ...pts.slice(i + 1, j + 1)];
+      if (candidate.length < 3) continue;
+      const area = Math.abs(polygonAreaSigned(candidate));
+      if (area > bestArea) {
+        bestArea = area;
+        best = candidate;
+      }
+    }
+  }
+
+  return best || pts;
+}
+
+/**
+ * Removes tiny local backtrack spikes / micro-loops caused by stylus jitter at 90° corners.
+ */
+function removeCornerMicroLoops2D(pts, closed = false, maxSpikeLen = 4.0) {
+  if (!pts || pts.length < 4) return pts;
+  let curr = pts.map((p) => ({ x: p.x, y: p.y }));
+  let changed = true;
+  let guard = 0;
+
+  while (changed && guard < 4 && curr.length >= 4) {
+    changed = false;
+    guard++;
+    const next = [];
+    const n = curr.length;
+    for (let i = 0; i < n; i++) {
+      if (!closed && (i === 0 || i === n - 1)) {
+        next.push(curr[i]);
+        continue;
+      }
+      const prev = curr[(i - 1 + n) % n];
+      const p = curr[i];
+      const nxt = curr[(i + 1) % n];
+      const v1x = p.x - prev.x;
+      const v1y = p.y - prev.y;
+      const v2x = nxt.x - p.x;
+      const v2y = nxt.y - p.y;
+      const l1 = Math.hypot(v1x, v1y);
+      const l2 = Math.hypot(v2x, v2y);
+      if (l1 < 1e-4 || l2 < 1e-4) {
+        changed = true;
+        continue;
+      }
+      const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+      // Tiny backtrack spike: short legs reversing sharply back onto themselves
+      if (dot < -0.55 && Math.min(l1, l2) <= maxSpikeLen) {
+        changed = true;
+        continue;
+      }
+      next.push(p);
+    }
+    if (next.length >= 3) {
+      curr = next;
+    } else {
+      break;
+    }
+  }
+  return curr;
+}
+
 /**
  * Organic tremor-filtering smoother for freehand CAD strokes.
- * Filters hand jitter with RDP + Chaikin smoothing without forcing shapes into boxes/circles.
+ * Filters hand jitter with overshoot tail trimming, micro-loop cleanup, RDP + Chaikin smoothing
+ * without forcing shapes into boxes/circles.
  */
 export function smoothOrganicStroke(rawPoints2D, options = {}) {
-  const filtered = deduplicatePoints(rawPoints2D, 0.45);
+  const rawBB = rawPoints2D && rawPoints2D.length >= 2 ? boundingBox2D(rawPoints2D) : { diag: 0 };
+  const mergeDist = rawBB.diag > 20 ? 1.5 : 0.45;
+  const filtered = deduplicatePoints(rawPoints2D, mergeDist);
   if (filtered.length < 2) {
     return {
       type: 'freeform',
@@ -695,17 +799,31 @@ export function smoothOrganicStroke(rawPoints2D, options = {}) {
   const startEndDist = dist2(filtered[0], filtered[filtered.length - 1]);
   const closeThreshold = Math.max(12, bb.diag * 0.28);
   const autoClose = options.autoClose !== false;
-  const isClosed = options.forceClosed === true
+  let isClosed = options.forceClosed === true
     ? true
     : options.forceClosed === false
       ? false
       : autoClose && filtered.length >= 6 && startEndDist <= closeThreshold;
 
-  const workPts = isClosed && startEndDist < 0.8 && filtered.length > 3
-    ? filtered.slice(0, -1)
-    : filtered;
+  let workPts = filtered;
+  if (isClosed) {
+    // 1. Trim natural pen closing overshoot (last 25% crossing first 25%)
+    const trimmed = trimOvershootTails2D(workPts);
+    if (trimmed !== workPts) {
+      workPts = trimmed;
+      isClosed = true;
+    } else if (startEndDist < 1.5 && workPts.length > 3) {
+      workPts = workPts.slice(0, -1);
+    }
+    // Also remove tiny backtrack loops at corners before RDP
+    const maxSpike = Math.min(5.0, Math.max(2.0, bb.diag * 0.04));
+    workPts = removeCornerMicroLoops2D(workPts, true, maxSpike);
+  } else {
+    const maxSpike = Math.min(4.0, Math.max(1.5, bb.diag * 0.03));
+    workPts = removeCornerMicroLoops2D(workPts, false, maxSpike);
+  }
 
-  const epsilon = Math.max(0.4, bb.diag * 0.008);
+  const epsilon = Math.max(0.6, bb.diag * 0.012);
   let simplified;
   if (isClosed && workPts.length >= 6) {
     // Split closed contour at farthest vertex from start so RDP preserves the loop cleanly
@@ -724,6 +842,10 @@ export function smoothOrganicStroke(rawPoints2D, options = {}) {
     if (simplified.length < 3) simplified = workPts;
   } else {
     simplified = rdpSimplify(workPts, epsilon);
+  }
+
+  if (isClosed) {
+    simplified = removeCornerMicroLoops2D(simplified, true, Math.min(5.0, Math.max(2.0, bb.diag * 0.04)));
   }
 
   const smoothed = chaikinSmooth(simplified, 2, isClosed);
@@ -777,27 +899,28 @@ function segmentsIntersect2D(a, b, c, d, eps = 1e-6) {
 }
 
 /**
- * Returns true if any two non-adjacent segments of a 2D polyline/polygon cross or overlap.
- * Adjacent segments (including wrap-around when `closed` is true) are ignored.
+ * Returns true if any two non-adjacent segments of a 2D polyline/polygon genuinely cross.
+ * Adjacent segments (including wrap-around when `closed` is true) and shared endpoints are ignored.
  */
 export function hasSelfIntersection2D(points2D, closed = true) {
   if (!points2D || points2D.length < 4) return false;
   const n = points2D.length;
   const segCount = closed ? n : n - 1;
+  const eps = 1e-4;
 
   for (let i = 0; i < segCount; i++) {
     const a = points2D[i];
     const b = points2D[(i + 1) % n];
-    if (dist2(a, b) < 1e-5) continue;
+    if (dist2(a, b) < eps) continue;
 
     for (let j = i + 2; j < segCount; j++) {
       // Skip wrap-around adjacent pair (last edge & first edge)
       if (closed && i === 0 && j === segCount - 1) continue;
       const c = points2D[j];
       const d = points2D[(j + 1) % n];
-      if (dist2(c, d) < 1e-5) continue;
+      if (dist2(c, d) < eps) continue;
 
-      if (segmentsIntersect2D(a, b, c, d)) {
+      if (segmentsIntersect2D(a, b, c, d, 1e-6)) {
         return true;
       }
     }
