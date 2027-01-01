@@ -64,6 +64,12 @@ class SketchCADApp {
           this.state.sketches
         ),
       clearSnapIndicator: () => this.sceneMgr.snapMgr.clear(),
+      onHoverPoint: (worldPt, planeNormal, showRing) => {
+        this.sceneMgr.reticle.update(worldPt, planeNormal, { showRing });
+      },
+      onHoverLeave: () => {
+        this.sceneMgr.reticle.hide();
+      },
       onWorkplaneDepthAligned: (offsetMm) => {
         this.state.depthOffset = offsetMm;
         this.ui.syncHeader(this.state, this.sceneMgr.workplane.getActivePlane().label, false);
@@ -115,16 +121,10 @@ class SketchCADApp {
     this.bindKeyboardShortcuts();
     this.registerServiceWorker();
 
-    // Load default rich starter template so user can explore immediately
+    // Load default rich starter template in clean State A (no selection, ~90% 3D viewport)
     this.loadTemplate('bracket', false);
-
-    // Collapse inspector drawer by default on narrow portrait phone/tablet screens
-    if (window.innerWidth <= 768) {
-      const drawer = document.getElementById('inspector-drawer');
-      const toggleBtn = document.getElementById('btn-toggle-inspector');
-      drawer?.classList.add('collapsed');
-      toggleBtn?.setAttribute('aria-pressed', 'false');
-    }
+    this.state.selectedIds = [];
+    this.refreshUI();
 
     // Optional localhost-only MCP WebSocket bridge (silent offline on GitHub Pages)
     this.mcpClient = new McpBridgeClient(this);
@@ -152,7 +152,8 @@ class SketchCADApp {
         if (this.state.selectedIds.length > 0) this.deleteSelected();
         return;
       }
-      if (key === 'v') this.setTool('select');
+      if (key === 'v') this.lookAtActivePlane();
+      else if (key === 'q') this.setTool('select');
       else if (e.shiftKey && key === 's') {
         e.preventDefault();
         this.toggleSnapEnabled();
@@ -239,9 +240,23 @@ class SketchCADApp {
 
     this.state.sketches.set(sketch.id, sketch);
     this.state.selectedIds = [sketch.id];
+
+    // If auto-cleaned (not chained), push a Raw snapshot first so 1st Undo reverts Clean -> Raw, 2nd Undo deletes.
+    const wasAutoCleaned = !chainedMsg && result.type !== 'freeform' && sketch.rawPoints?.length >= 2;
+    if (wasAutoCleaned) {
+      sketch.mode = 'raw';
+      this.state.pushHistory();
+      sketch.mode = 'clean';
+    }
     this.state.pushHistory();
     this.refreshUI();
     this.ui.showToast(chainedMsg || `Recognized ${result.type}${result.closed ? ' (closed)' : ' (open)'}`);
+  }
+
+  lookAtActivePlane(durationMs = 250) {
+    const pose = this.sceneMgr.alignCameraToWorkplane(durationMs);
+    this.ui.showToast(`Aligned camera 90° to ${this.sceneMgr.workplane.getActivePlane().label}`);
+    return pose;
   }
 
   toggleSnapEnabled() {

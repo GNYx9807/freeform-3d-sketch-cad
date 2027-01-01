@@ -20,8 +20,9 @@ import { parseSTLBuffer, parseOBJText } from '../src/geometry/importMesh.js';
 import { resizeSketchToDimension, resizeSolidAnchored, scaleSolidToMeasuredDistance } from '../src/geometry/dimensions.js';
 import { createLinearArray, createCircularArray } from '../src/geometry/array.js';
 import { createFastenerCutterGeometry, getFastenerDimensions, orientGeometryToSurface } from '../src/geometry/fasteners.js';
-import { computeAlignedPlaneOffset, PLANE_PRESETS } from '../src/interaction/workplane.js';
+import { computeAlignedPlaneOffset, pickAutoPlaneWithHysteresis, computeLookAtPlaneCameraPose, PLANE_PRESETS } from '../src/interaction/workplane.js';
 import { tryAutoChainSketch, getSketchWorldPoints } from '../src/sketch/chain.js';
+import { AppState } from '../src/core/state.js';
 
 const XZ_PLANE = {
   origin: new THREE.Vector3(0, 0, 0),
@@ -702,4 +703,69 @@ test('Auto-Chain closes 4 coplanar edges into a loop and Extrudes watertight', (
   assert.equal(a.nonManifoldEdges, 0);
   assert.equal(a.isWatertight, true);
   assert.ok(Math.abs(a.volumeCm3 - 14.4) < 0.05, `Expected ~14.4 cm³, got ${a.volumeCm3}`);
+});
+
+test('Default workplane is fixed XZ and Auto-Plane applies ±12° hysteresis', () => {
+  const st = new AppState();
+  assert.equal(st.planeMode, 'XZ');
+
+  // 50° towards Z from Y (45° + 5° wobble) should stay locked on XZ
+  const rad50 = (50 * Math.PI) / 180;
+  const dir50 = new THREE.Vector3(0, Math.cos(rad50), Math.sin(rad50)).normalize();
+  assert.equal(pickAutoPlaneWithHysteresis(dir50, 'XZ', 12), 'XZ');
+
+  // 62° towards Z (> 45° + 12° = 57°) should switch cleanly to XY
+  const rad62 = (62 * Math.PI) / 180;
+  const dir62 = new THREE.Vector3(0, Math.cos(rad62), Math.sin(rad62)).normalize();
+  assert.equal(pickAutoPlaneWithHysteresis(dir62, 'XZ', 12), 'XY');
+});
+
+test('computeLookAtPlaneCameraPose aligns camera 90° perpendicular to workplane', () => {
+  const planes = [
+    { origin: new THREE.Vector3(0, 15, 0), uAxis: PLANE_PRESETS.XZ.uAxis, vAxis: PLANE_PRESETS.XZ.vAxis, normal: PLANE_PRESETS.XZ.normal },
+    { origin: new THREE.Vector3(0, 0, 20), uAxis: PLANE_PRESETS.XY.uAxis, vAxis: PLANE_PRESETS.XY.vAxis, normal: PLANE_PRESETS.XY.normal },
+    { origin: new THREE.Vector3(40, 0, 0), uAxis: PLANE_PRESETS.YZ.uAxis, vAxis: PLANE_PRESETS.YZ.vAxis, normal: PLANE_PRESETS.YZ.normal },
+    { origin: new THREE.Vector3(5, 10, -5), uAxis: new THREE.Vector3(1, 0, 0), vAxis: new THREE.Vector3(0, 0.7071, 0.7071).normalize(), normal: new THREE.Vector3(0, -0.7071, 0.7071).normalize() },
+  ];
+
+  for (const p of planes) {
+    const pose = computeLookAtPlaneCameraPose(p, 150);
+    const dot = Math.abs(pose.lookDir.dot(p.normal.clone().normalize()));
+    assert.ok(dot > 0.9999, `Expected perpendicular lookDir, got dot=${dot}`);
+  }
+});
+
+test('Auto-clean Undo reverts Clean -> Raw on 1st Undo and deletes on 2nd Undo', () => {
+  const st = new AppState();
+  // Baseline empty history snapshot
+  st.pushHistory();
+
+  const sk = {
+    id: 'sk_test',
+    name: 'Circle 1',
+    visible: true,
+    type: 'circle',
+    closed: true,
+    is3DPolyline: false,
+    mode: 'raw',
+    snapStrength: 1.0,
+    confidence: 0.95,
+    params: { cx: 0, cy: 0, radius: 15 },
+    plane: { ...XZ_PLANE, label: 'XZ' },
+    rawPoints: [{ x: 0, y: 0 }, { x: 10, y: 2 }],
+    cleanPoints: [{ x: 0, y: 0 }, { x: 10, y: 0 }],
+    points: [{ x: 0, y: 0 }, { x: 10, y: 0 }],
+  };
+  st.sketches.set(sk.id, sk);
+  st.pushHistory(); // Snapshot 1: Raw
+
+  sk.mode = 'clean';
+  st.pushHistory(); // Snapshot 2: Clean
+
+  const snap1 = st.undoSnapshot();
+  assert.equal(snap1.sketches.length, 1);
+  assert.equal(snap1.sketches[0].mode, 'raw');
+
+  const snap2 = st.undoSnapshot();
+  assert.equal(snap2.sketches.length, 0);
 });

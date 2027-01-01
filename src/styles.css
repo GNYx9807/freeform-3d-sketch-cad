@@ -722,6 +722,27 @@ button svg {
   color: #fde68a;
 }
 
+.reticle-height-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.86);
+  border: 1px solid #475569;
+  color: #cbd5e1;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 24;
+}
+
+.reticle-height-label[hidden] {
+  display: none;
+}
+
 .live-cursor-dim {
   position: absolute;
   top: 0;
@@ -984,6 +1005,204 @@ button svg {
 .unit-btn-row {
   display: inline-flex;
   gap: 4px;
+}
+
+/* v2.2 Contextual UI: Menus, Slim Toolbar, Bottom Context Bar & Bottom Sheet */
+.menu-anchor {
+  position: relative;
+}
+
+.dropdown-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 210px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px;
+  background: rgba(17, 22, 32, 0.96);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  z-index: 60;
+}
+
+.dropdown-popover[hidden] {
+  display: none;
+}
+
+.more-popover {
+  width: min(300px, calc(100vw - 24px));
+  gap: 10px;
+  padding: 10px;
+}
+
+.menu-item {
+  width: 100%;
+  justify-content: flex-start;
+  background: transparent;
+  border-color: transparent;
+  padding: 6px 10px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
+@media (hover: hover) {
+  .menu-item:hover {
+    background: var(--bg-hover);
+    border-color: transparent;
+  }
+}
+
+.menu-sep {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 3px 0;
+}
+
+.popover-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.popover-section:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.popover-heading {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.popover-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.popover-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.popover-field label {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.popover-field select {
+  width: 152px;
+}
+
+.depth-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.depth-row input[type="range"] {
+  flex: 1;
+  min-inline-size: 48px;
+}
+
+.look-btn {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+}
+
+.undo-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+}
+
+.mini-icon-btn {
+  min-inline-size: 26px;
+  min-block-size: 30px;
+  padding: 0;
+  background: transparent;
+  border-color: transparent;
+  border-radius: 7px;
+}
+
+.drawer-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.context-bar {
+  position: absolute;
+  left: 50%;
+  bottom: max(18px, env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 7px 9px;
+  background: rgba(17, 22, 32, 0.94);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  box-shadow: var(--shadow);
+  max-width: calc(100vw - 24px);
+  overflow-x: auto;
+  z-index: 32;
+}
+
+.context-bar[hidden] {
+  display: none;
+}
+
+.ctx-btn {
+  min-block-size: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ctx-btn.danger {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+@media (max-width: 768px) {
+  .right-drawer {
+    top: auto;
+    left: max(8px, env(safe-area-inset-left, 0px));
+    right: max(8px, env(safe-area-inset-right, 0px));
+    bottom: max(8px, env(safe-area-inset-bottom, 0px));
+    width: auto;
+    max-height: 48dvh;
+    border-radius: 16px;
+  }
+  .right-drawer.collapsed {
+    transform: translateY(calc(100% + 20px));
+    opacity: 0;
+  }
+  .topbar {
+    overflow: visible;
+  }
 }
 
 /* Toast Status */

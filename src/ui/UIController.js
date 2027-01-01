@@ -19,6 +19,8 @@ export class UIController {
     this.depthValue = document.getElementById('depth-value');
     this.toastEl = document.getElementById('status-toast');
     this.drawer = document.getElementById('inspector-drawer');
+    this.contextBar = document.getElementById('context-bar');
+    this.drawerPinned = false;
 
     this.bindStaticEvents();
   }
@@ -82,6 +84,11 @@ export class UIController {
         this.app.setPlaneMode(mode);
         document.querySelectorAll('[data-plane]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
       });
+    });
+
+    // Look At Plane (90° perpendicular camera align)
+    document.getElementById('btn-look-at-plane')?.addEventListener('click', () => {
+      this.app.lookAtActivePlane();
     });
 
     // 3D Snap & Auto-Chain toggles
@@ -208,8 +215,86 @@ export class UIController {
     document.getElementById('btn-export-glb').addEventListener('click', () => this.app.exportGLB());
 
     document.getElementById('btn-toggle-inspector').addEventListener('click', (e) => {
-      const collapsed = this.drawer.classList.toggle('collapsed');
-      e.currentTarget.setAttribute('aria-pressed', String(!collapsed));
+      this.closeMenus?.();
+      const willOpen = this.drawer.classList.contains('collapsed');
+      this.drawerPinned = willOpen;
+      this.drawer.classList.toggle('collapsed', !willOpen);
+      e.currentTarget.setAttribute('aria-pressed', String(willOpen));
+    });
+
+    // Dropdown popover menus (File & More)
+    const fileBtn = document.getElementById('btn-file-menu');
+    const filePop = document.getElementById('file-menu-popover');
+    const moreBtn = document.getElementById('btn-more-menu');
+    const morePop = document.getElementById('more-menu-popover');
+
+    const closeMenus = () => {
+      if (filePop) filePop.hidden = true;
+      if (morePop) morePop.hidden = true;
+      fileBtn?.setAttribute('aria-expanded', 'false');
+      moreBtn?.setAttribute('aria-expanded', 'false');
+    };
+    this.closeMenus = closeMenus;
+
+    fileBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = filePop.hidden;
+      closeMenus();
+      filePop.hidden = !willOpen;
+      fileBtn.setAttribute('aria-expanded', String(willOpen));
+    });
+    moreBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = morePop.hidden;
+      closeMenus();
+      morePop.hidden = !willOpen;
+      moreBtn.setAttribute('aria-expanded', String(willOpen));
+    });
+    filePop?.querySelectorAll('.menu-item').forEach((item) => {
+      item.addEventListener('click', () => closeMenus());
+    });
+    morePop?.addEventListener('click', (e) => e.stopPropagation());
+    document.addEventListener('click', () => closeMenus());
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeMenus();
+    });
+
+    // Bottom floating Sketch Context Bar (State B)
+    document.getElementById('ctx-extrude')?.addEventListener('click', () => {
+      const sk = this.app.state.selectedIds.map((id) => this.app.state.sketches.get(id)).find((s) => s?.closed);
+      if (sk) this.app.extrudeSketch(sk, 20, 0, 'new');
+      else this.showToast('Close the sketch loop first to extrude.');
+    });
+    document.getElementById('ctx-tube')?.addEventListener('click', () => {
+      const sk = this.app.state.selectedIds.map((id) => this.app.state.sketches.get(id)).find(Boolean);
+      if (sk) this.app.tubeSketch(sk, sk.tubeDiameter ?? 10, sk.tubeProfile ?? 'circular');
+    });
+    document.getElementById('ctx-loft')?.addEventListener('click', () => this.app.runLoft());
+    document.getElementById('ctx-raw-toggle')?.addEventListener('click', () => {
+      const sk = this.app.state.selectedIds.map((id) => this.app.state.sketches.get(id)).find(Boolean);
+      if (sk && !sk.is3DPolyline) {
+        this.app.setSketchMode(sk.id, sk.mode === 'raw' ? 'clean' : 'raw');
+      }
+    });
+    document.getElementById('ctx-open-inspector')?.addEventListener('click', () => {
+      this.drawerPinned = true;
+      this.drawer.classList.remove('collapsed');
+      document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'true');
+    });
+    document.getElementById('ctx-delete')?.addEventListener('click', () => this.app.deleteSelected());
+
+    document.getElementById('btn-close-drawer')?.addEventListener('click', () => {
+      this.drawerPinned = false;
+      this.drawer.classList.add('collapsed');
+      document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'false');
+    });
+    document.getElementById('btn-menu-fasteners')?.addEventListener('click', () => {
+      closeMenus();
+      this.drawerPinned = true;
+      this.toggleFastenerPanel(true);
+    });
+    document.getElementById('btn-close-fasteners')?.addEventListener('click', () => {
+      this.toggleFastenerPanel(false);
     });
 
     // Fastener library controls
@@ -224,12 +309,14 @@ export class UIController {
     const aiBtn = document.getElementById('btn-ai-cleanup');
     const aiPanel = document.getElementById('ai-cleanup-panel');
     aiBtn.addEventListener('click', () => {
+      this.closeMenus?.();
       const willOpen = aiPanel.hidden;
       aiPanel.hidden = !willOpen;
       aiBtn.setAttribute('aria-pressed', String(willOpen));
-      if (willOpen && this.drawer.classList.contains('collapsed')) {
+      if (willOpen) {
+        this.drawerPinned = true;
         this.drawer.classList.remove('collapsed');
-        document.getElementById('btn-toggle-inspector').setAttribute('aria-pressed', 'true');
+        document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'true');
       }
     });
     document.getElementById('btn-ghost-toggle').addEventListener('click', () => {
@@ -305,6 +392,55 @@ export class UIController {
     if (snapBtn) snapBtn.setAttribute('aria-pressed', String(Boolean(state.snapEnabled)));
     const chainBtn = document.getElementById('btn-chain-toggle');
     if (chainBtn) chainBtn.setAttribute('aria-pressed', String(Boolean(state.autoChain)));
+
+    this.syncContextualLayout(state);
+  }
+
+  /**
+   * 3-State Contextual UI:
+   * - State A (no selection): hide bottom context bar & collapse right drawer (unless pinned)
+   * - State B (sketch(es) selected): show floating bottom sketch action bar
+   * - State C (solid(s) selected): open solid properties drawer automatically
+   */
+  syncContextualLayout(state) {
+    const sel = state.selectedIds || [];
+    const hasSketch = sel.some((id) => state.sketches.has(id));
+    const hasSolid = sel.some((id) => state.solids.has(id));
+
+    if (hasSolid) {
+      if (this.contextBar) this.contextBar.hidden = true;
+      this.drawer.classList.remove('collapsed');
+      document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'true');
+      return;
+    }
+
+    if (hasSketch) {
+      if (this.contextBar) {
+        this.contextBar.hidden = false;
+        const selectedSketches = sel.map((id) => state.sketches.get(id)).filter(Boolean);
+        const closedCount = selectedSketches.filter((s) => s.closed).length;
+        const extBtn = document.getElementById('ctx-extrude');
+        const loftBtn = document.getElementById('ctx-loft');
+        const rawBtn = document.getElementById('ctx-raw-toggle');
+        if (extBtn) extBtn.setAttribute('aria-disabled', String(closedCount === 0));
+        if (loftBtn) loftBtn.setAttribute('aria-disabled', String(closedCount < 2));
+        if (rawBtn && selectedSketches.length === 1) {
+          rawBtn.textContent = selectedSketches[0].mode === 'raw' ? 'Show Clean' : 'Show Raw';
+        }
+      }
+      if (!this.drawerPinned) {
+        this.drawer.classList.add('collapsed');
+        document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'false');
+      }
+      return;
+    }
+
+    // State A: nothing selected
+    if (this.contextBar) this.contextBar.hidden = true;
+    if (!this.drawerPinned) {
+      this.drawer.classList.add('collapsed');
+      document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'false');
+    }
   }
 
   renderOutliner(state) {
@@ -681,6 +817,20 @@ export class UIController {
     bedBtn.addEventListener('click', () => this.app.dropSelectedToBed());
     solidActions.append(shellBtn, bedBtn);
     this.inspectorContent.appendChild(solidActions);
+
+    const solidActions2 = document.createElement('div');
+    solidActions2.className = 'action-stack';
+    const flatBtn = document.createElement('button');
+    flatBtn.type = 'button';
+    flatBtn.id = 'btn-solid-layflat';
+    flatBtn.textContent = 'Lay Flat (F)';
+    flatBtn.addEventListener('click', () => this.app.setTool('layflat'));
+    const boltBtn = document.createElement('button');
+    boltBtn.type = 'button';
+    boltBtn.textContent = 'Bolt Holes (M2–M5)';
+    boltBtn.addEventListener('click', () => this.toggleFastenerPanel(true));
+    solidActions2.append(flatBtn, boltBtn);
+    this.inspectorContent.appendChild(solidActions2);
 
     // Pattern / Array controls
     const hrArr = document.createElement('hr');

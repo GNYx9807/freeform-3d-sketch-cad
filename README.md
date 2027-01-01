@@ -8,9 +8,13 @@ A **zero-API, zero-server** browser-based 3D CAD studio that turns rough freefor
 - **Stylus vs Touch Separation:** On tablets, `pointerType === 'pen'` draws immediately without changing modes, while `touch` orbits (1 finger) and zooms/pans (2 fingers). Toggle **`Finger`** for touch-only drawing.
 - **Desktop Controls:** Left-drag draws in Sketch mode; right-drag (or `Space` + drag) orbits; scroll wheel zooms.
 - **3 Smart Workplanes:**
-  - **Auto-Plane:** Tracks the dominant camera axis (`XZ`, `XY`, `YZ`) with a 10 mm grid (lock manually from the top bar).
+  - **Fixed `XZ` Default & Hysteresis Auto-Plane:** Starts locked on the floor (`XZ`) so orbiting never surprises you; enable **Auto-Plane** in `⋯ Menu` for `±12°` hysteresis switching.
+  - **Look At Plane (`V`):** Smoothly aligns the camera 90° perpendicular to the active workplane for crisp 2D-like sketching.
+  - **3D Hover Reticle & Height Drop Line:** Shows a live target ring plus a dashed vertical projection line to `Y = 0` with `Y: XX.X mm` readout.
+  - **3D Endpoint/Midpoint Snap (`Shift+S`) & Auto-Chain:** Screen-space snapping aligns the workplane depth automatically to the snapped 3D point and chains connected edges into coplanar loops or true 3D polylines.
   - **Draw-on-Surface:** Starting a stroke on an existing solid face locks onto its plane and world normal.
   - **Depth Offset:** Slide the active workplane along its normal in millimeters (`−10 mm` / `+10 mm` steps + slider).
+- **3-State Contextual UI:** Starts with a slim 4-tool bar (`Draw / Select / Measure / Undo-Redo`) and hidden Inspector so ~90% of the screen stays open; selecting a sketch pops up a floating bottom action bar (`Extrude / Tube / Loft / Clean-Raw / Delete`), and selecting a solid opens the contextual Properties drawer (bottom sheet on tablets). Secondary tools live neatly inside **`File ▾`** and **`⋯ Menu`**.
 
 ### Instant Auto-Clean Sketch Engine
 When you lift the pen or mouse (`pointerup`), rough strokes are classified and cleaned mathematically:

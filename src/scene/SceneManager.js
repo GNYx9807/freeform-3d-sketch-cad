@@ -3,11 +3,12 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { plane2DTo3D } from '../geometry/manifold.js';
 import { getSolidMaterial } from '../geometry/materials.js';
-import { WorkplaneManager } from '../interaction/workplane.js';
+import { WorkplaneManager, computeLookAtPlaneCameraPose } from '../interaction/workplane.js';
 import { PushPullHandle } from '../interaction/pushPullHandle.js';
 import { MeasureTool } from '../interaction/measureTool.js';
 import { LiveDimensionOverlay } from '../interaction/liveDimension.js';
 import { SketchSnapManager } from '../interaction/sketchSnap.js';
+import { SketchReticle } from '../interaction/sketchReticle.js';
 import { getSketchWorldPoints } from '../sketch/chain.js';
 
 export class SceneManager {
@@ -56,6 +57,13 @@ export class SceneManager {
       TWO: THREE.TOUCH.DOLLY_PAN,
     };
     this.controls.target.set(0, 12, 0);
+    this.cameraAnim = null;
+    this.controls.addEventListener('start', () => {
+      if (this.cameraAnim) {
+        this.cameraAnim = null;
+        this.camera.up.set(0, 1, 0);
+      }
+    });
 
     // TransformControls (Three.js r179+: add .getHelper() to scene, NOT transformControls directly)
     this.transformControls = new TransformControls(this.camera, canvas);
@@ -82,6 +90,7 @@ export class SceneManager {
       onCommitDimension: (id, v1, field, v2) => this.cb.onCommitSketchDimension?.(id, v1, field, v2),
     });
     this.snapMgr = new SketchSnapManager(document.getElementById('snap-indicator'));
+    this.reticle = new SketchReticle(this.scene, this.camera, canvas, document.getElementById('reticle-height-label'));
 
     // Mirror plane indicators
     this.mirrorPlanes = {
@@ -146,14 +155,56 @@ export class SceneManager {
     this.renderer.setSize(width, height, false);
   }
 
+  /**
+   * Smoothly aligns the camera 90° perpendicular to the active workplane (~250 ms).
+   */
+  alignCameraToWorkplane(durationMs = 250) {
+    const plane = this.workplane.getActivePlane(true);
+    const curDist = this.camera.position.distanceTo(this.controls.target);
+    const targetDist = Math.max(80, Math.min(320, curDist || 160));
+    const pose = computeLookAtPlaneCameraPose(plane, targetDist);
+
+    if (durationMs <= 0) {
+      this.cameraAnim = null;
+      this.camera.position.copy(pose.position);
+      this.controls.target.copy(pose.target);
+      this.camera.up.copy(pose.up);
+      this.camera.lookAt(pose.target);
+      this.controls.update();
+      return pose;
+    }
+
+    this.cameraAnim = {
+      startTime: performance.now(),
+      durationMs,
+      fromPos: this.camera.position.clone(),
+      toPos: pose.position,
+      fromTarget: this.controls.target.clone(),
+      toTarget: pose.target,
+      fromUp: this.camera.up.clone(),
+      toUp: pose.up,
+    };
+    return pose;
+  }
+
   animate() {
     this.rafId = requestAnimationFrame(this.animate);
+    if (this.cameraAnim) {
+      const a = this.cameraAnim;
+      const t = Math.min(1, (performance.now() - a.startTime) / a.durationMs);
+      const ease = 1 - Math.pow(1 - t, 3);
+      this.camera.position.lerpVectors(a.fromPos, a.toPos, ease);
+      this.controls.target.lerpVectors(a.fromTarget, a.toTarget, ease);
+      this.camera.up.lerpVectors(a.fromUp, a.toUp, ease).normalize();
+      if (t >= 1) this.cameraAnim = null;
+    }
     this.controls.update();
     if (this.workplane.updateFromCamera(this.camera)) {
       this.cb.onWorkplaneChange?.(this.workplane.getActivePlane().label);
     }
     this.measureTool.updateLabelPosition(this.canvas);
     this.liveDim.updatePosition();
+    this.reticle.updateLabelPosition();
     this.renderer.render(this.scene, this.camera);
   }
 

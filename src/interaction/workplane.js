@@ -27,10 +27,46 @@ export function computeAlignedPlaneOffset(worldPoint, planeNormal) {
   return p.dot(n.clone().normalize());
 }
 
+/**
+ * Picks the dominant auto-plane with angular hysteresis (default ±12° around 45°),
+ * preventing XZ <-> XY <-> YZ flickering when orbiting near diagonal angles.
+ */
+export function pickAutoPlaneWithHysteresis(cameraDir, currentKey = 'XZ', hysteresisDeg = 12) {
+  const ax = Math.abs(cameraDir.x);
+  const ay = Math.abs(cameraDir.y);
+  const az = Math.abs(cameraDir.z);
+
+  const scores = { XZ: ay, XY: az, YZ: ax };
+  let bestKey = 'XZ';
+  if (ay >= ax && ay >= az) bestKey = 'XZ';
+  else if (az >= ax && az >= ay) bestKey = 'XY';
+  else bestKey = 'YZ';
+
+  if (bestKey === currentKey) return currentKey;
+
+  const curVal = scores[currentKey] ?? 0;
+  const bestVal = scores[bestKey] ?? 0;
+  const angleDeg = (Math.atan2(bestVal, Math.max(curVal, 1e-6)) * 180) / Math.PI;
+  return angleDeg > 45 + hysteresisDeg ? bestKey : currentKey;
+}
+
+/**
+ * Computes a perpendicular camera pose looking directly at the active workplane origin.
+ */
+export function computeLookAtPlaneCameraPose(plane, distance = 160) {
+  const origin = plane.origin.clone();
+  const normal = plane.normal.clone().normalize();
+  const vAxis = plane.vAxis ? plane.vAxis.clone().normalize() : new THREE.Vector3(0, 1, 0);
+  const up = Math.abs(normal.y) > 0.9 ? new THREE.Vector3(0, 0, -1) : vAxis;
+  const position = origin.clone().addScaledVector(normal, distance);
+  const lookDir = new THREE.Vector3().subVectors(origin, position).normalize();
+  return { position, target: origin, up, lookDir };
+}
+
 export class WorkplaneManager {
   constructor(scene) {
     this.scene = scene;
-    this.mode = 'auto'; // 'auto' | 'XZ' | 'XY' | 'YZ'
+    this.mode = 'XZ'; // Default fixed floor plane ('XZ' | 'XY' | 'YZ' | 'auto')
     this.depthOffset = 0;
     this.activeKey = 'XZ';
     this.surfaceLock = null; // { origin, uAxis, vAxis, normal, label }
@@ -123,13 +159,7 @@ export class WorkplaneManager {
     if (this.mode !== 'auto' || this.surfaceLock) return false;
     const dir = new THREE.Vector3();
     camera.getWorldDirection(dir);
-    const ax = Math.abs(dir.x);
-    const ay = Math.abs(dir.y);
-    const az = Math.abs(dir.z);
-    let nextKey = 'XZ';
-    if (ay >= ax && ay >= az) nextKey = 'XZ';
-    else if (az >= ax && az >= ay) nextKey = 'XY';
-    else nextKey = 'YZ';
+    const nextKey = pickAutoPlaneWithHysteresis(dir, this.activeKey, 12);
 
     if (nextKey !== this.activeKey) {
       this.activeKey = nextKey;

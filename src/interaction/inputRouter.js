@@ -18,6 +18,7 @@ export class InputRouter {
     this.ndc = new THREE.Vector2();
     this.spaceDown = false;
     this.drawing = false;
+    this.drawingPointerType = null;
     this.activePointerId = null;
     this.strokePlane = null;
     this.strokeThreePlane = null;
@@ -30,13 +31,16 @@ export class InputRouter {
     this.handlePointerDown = this.onPointerDown.bind(this);
     this.handlePointerMove = this.onPointerMove.bind(this);
     this.handlePointerUp = this.onPointerUp.bind(this);
+    this.handlePointerCancel = this.onPointerCancel.bind(this);
+    this.handlePointerLeave = this.onPointerLeave.bind(this);
     this.handleKeyDown = this.onKeyDown.bind(this);
     this.handleKeyUp = this.onKeyUp.bind(this);
 
     canvas.addEventListener('pointerdown', this.handlePointerDown);
+    canvas.addEventListener('pointerleave', this.handlePointerLeave);
     window.addEventListener('pointermove', this.handlePointerMove);
     window.addEventListener('pointerup', this.handlePointerUp);
-    window.addEventListener('pointercancel', this.handlePointerUp);
+    window.addEventListener('pointercancel', this.handlePointerCancel);
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
   }
@@ -78,6 +82,11 @@ export class InputRouter {
   }
 
   onPointerDown(event) {
+    // Palm rejection: while drawing with a stylus, ignore stray touch events
+    if (this.drawing && this.drawingPointerType === 'pen' && event.pointerType === 'touch') {
+      return;
+    }
+
     if (event.pointerType === 'touch') {
       this.activeTouches.add(event.pointerId);
       if (this.activeTouches.size > 1 && this.drawing) {
@@ -116,6 +125,7 @@ export class InputRouter {
         this.startSnapPoint = snapHit.point.clone();
 
         this.drawing = true;
+        this.drawingPointerType = event.pointerType;
         this.activePointerId = event.pointerId;
         this.controls.enabled = false;
         this.rawPoints2D = [this.workplane.projectPointTo2D(snapHit.point, this.strokePlane)];
@@ -148,6 +158,7 @@ export class InputRouter {
       }
 
       this.drawing = true;
+      this.drawingPointerType = event.pointerType;
       this.activePointerId = event.pointerId;
       this.controls.enabled = false;
       this.rawPoints2D = [this.workplane.projectPointTo2D(hitPt, this.strokePlane)];
@@ -178,7 +189,27 @@ export class InputRouter {
       this.cb.clearSnapIndicator?.();
     }
 
-    if (!this.drawing || event.pointerId !== this.activePointerId) return;
+    if (!this.drawing) {
+      if (snapAllowed) {
+        this.raycaster.setFromCamera(this.ndc, this.camera);
+        if (snapHit) {
+          this.cb.onHoverPoint?.(snapHit.point, this.workplane.getActivePlane().normal, false);
+        } else {
+          const hitPt = new THREE.Vector3();
+          const plane = this.workplane.getActivePlane();
+          if (this.raycaster.ray.intersectPlane(this.workplane.getThreePlane(plane), hitPt)) {
+            this.cb.onHoverPoint?.(hitPt, plane.normal, true);
+          } else {
+            this.cb.onHoverLeave?.();
+          }
+        }
+      } else {
+        this.cb.onHoverLeave?.();
+      }
+      return;
+    }
+
+    if (event.pointerId !== this.activePointerId) return;
 
     let hitPt = new THREE.Vector3();
     if (snapHit) {
@@ -216,6 +247,7 @@ export class InputRouter {
         endSnapPoint: this.endSnapPoint,
       };
       this.drawing = false;
+      this.drawingPointerType = null;
       this.activePointerId = null;
       this.startSnapPoint = null;
       this.endSnapPoint = null;
@@ -239,18 +271,41 @@ export class InputRouter {
     this.pointerDownPos = null;
   }
 
+  onPointerCancel(event) {
+    if (event.pointerType === 'touch') {
+      this.activeTouches.delete(event.pointerId);
+    }
+    if (this.drawing && event.pointerId === this.activePointerId) {
+      this.canvas.releasePointerCapture?.(event.pointerId);
+      this.cancelStroke();
+      this.controls.enabled = true;
+    }
+  }
+
+  onPointerLeave() {
+    if (!this.drawing) {
+      this.cb.onHoverLeave?.();
+      this.cb.clearSnapIndicator?.();
+    }
+  }
+
   cancelStroke() {
     this.drawing = false;
+    this.drawingPointerType = null;
     this.activePointerId = null;
+    this.startSnapPoint = null;
+    this.endSnapPoint = null;
     this.rawPoints2D = [];
+    this.cb.clearSnapIndicator?.();
     this.cb.onStrokeCancel?.();
   }
 
   dispose() {
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    this.canvas.removeEventListener('pointerleave', this.handlePointerLeave);
     window.removeEventListener('pointermove', this.handlePointerMove);
     window.removeEventListener('pointerup', this.handlePointerUp);
-    window.removeEventListener('pointercancel', this.handlePointerUp);
+    window.removeEventListener('pointercancel', this.handlePointerCancel);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
   }
