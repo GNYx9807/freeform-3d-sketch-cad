@@ -24,7 +24,7 @@ When you open the CAD app on `http://localhost:5173/?mcp=1` (or click the **`MCP
   "mcpServers": {
     "sketch3d-cad": {
       "command": "node",
-      "args": ["/Users/guney/Projeler/CAD/freeform-3d-sketch-cad/mcp/server.js"],
+      "args": ["/ABSOLUTE/PATH/TO/freeform-3d-sketch-cad/mcp/server.js"],
       "env": {
         "MCP_CAD_PORT": "4318"
       }
