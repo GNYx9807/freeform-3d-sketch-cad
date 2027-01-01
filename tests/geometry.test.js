@@ -22,7 +22,7 @@ import { createLinearArray, createCircularArray } from '../src/geometry/array.js
 import { createFastenerCutterGeometry, getFastenerDimensions, orientGeometryToSurface } from '../src/geometry/fasteners.js';
 import { computeAlignedPlaneOffset, pickAutoPlaneWithHysteresis, computeLookAtPlaneCameraPose, PLANE_PRESETS } from '../src/interaction/workplane.js';
 import { tryAutoChainSketch, getSketchWorldPoints } from '../src/sketch/chain.js';
-import { AppState } from '../src/core/state.js';
+import { AppState, sanitizeSnapshot } from '../src/core/state.js';
 import { createAutosaveStore } from '../src/storage/autosave.js';
 import { createNumpadState, applyNumpadKey, commitNumpadValue } from '../src/ui/floatingNumpad.js';
 
@@ -853,4 +853,51 @@ test('Floating Numpad state enforces single decimal, sign permission, step, and 
   assert.equal(n.text, '');
   n = applyNumpadKey(n, '+1');
   assert.equal(n.text, '1');
+});
+
+test('sanitizeSnapshot skips corrupted/NaN sketches and geometries without throwing', () => {
+  const corrupted = {
+    sketches: [
+      null,
+      { id: 'bad_1', plane: null, rawPoints: 'not-an-array' },
+      { id: 'bad_nan', plane: { origin: [0, 0, 0], uAxis: [1, 0, 0], vAxis: [0, 1, 0], normal: [0, 0, 1] }, points: [[NaN, 0], [10, Infinity]] },
+      {
+        id: 'good_sk',
+        name: 'Valid Line',
+        plane: { origin: [0, 0, 0], uAxis: [1, 0, 0], vAxis: [0, 0, -1], normal: [0, 1, 0], label: 'XZ' },
+        points: [[0, 0], [25, 0]],
+      },
+    ],
+    solids: [
+      { id: 'bad_geo_nan', geometry: { position: [0, NaN, 0, 1, 0, 0, 0, 1, 0], index: [0, 1, 2] } },
+      { id: 'bad_geo_oob', geometry: { position: [0, 0, 0, 1, 0, 0, 0, 1, 0], index: [0, 1, 99] } },
+      {
+        id: 'good_so',
+        name: 'Valid Tri',
+        geometry: { position: [0, 0, 0, 10, 0, 0, 0, 10, 0], index: [0, 1, 2] },
+        position: [0, 0, 0],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+      },
+    ],
+    camera: { position: [NaN, 10, 20], target: [0, 0, 0] },
+    workplane: { mode: 'INVALID', depthOffset: NaN },
+  };
+
+  const res = sanitizeSnapshot(corrupted);
+  assert.equal(res.valid, true);
+  assert.equal(res.sketches.length, 1);
+  assert.equal(res.sketches[0].id, 'good_sk');
+  assert.equal(res.solids.length, 1);
+  assert.equal(res.solids[0].id, 'good_so');
+  assert.equal(res.skippedCount, 5);
+  assert.equal(res.camera, null);
+  assert.equal(res.workplane.mode, 'XZ');
+  assert.equal(res.workplane.depthOffset, 0);
+
+  // Completely unrecoverable payload returns valid=false cleanly
+  const empty = sanitizeSnapshot({ sketches: [null], solids: [{ id: 'x', geometry: null }] });
+  assert.equal(empty.valid, false);
+  assert.equal(empty.sketches.length, 0);
+  assert.equal(empty.solids.length, 0);
 });

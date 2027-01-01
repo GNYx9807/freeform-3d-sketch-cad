@@ -23,8 +23,26 @@ export class SceneManager {
     this.camera.position.set(115, 95, 130);
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.max(1, Math.min(window.devicePixelRatio || 1, 2)));
     this.renderer.setSize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight, false);
+    this.contextLost = false;
+
+    this.handleContextLost = (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+      this.cb.onContextLost?.();
+    };
+    this.handleContextRestored = () => {
+      this.contextLost = false;
+      this.cb.onContextRestored?.();
+      if (!this.rafId) {
+        this.rafId = requestAnimationFrame(this.animate);
+      }
+    };
+    canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
+    canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
 
     // Studio Lighting
     const hemi = new THREE.HemisphereLight(0xe2eeff, 0x1e2536, 0.85);
@@ -188,6 +206,7 @@ export class SceneManager {
   }
 
   animate() {
+    if (this.contextLost) return;
     this.rafId = requestAnimationFrame(this.animate);
     if (this.cameraAnim) {
       const a = this.cameraAnim;
@@ -464,6 +483,8 @@ export class SceneManager {
 
   dispose() {
     cancelAnimationFrame(this.rafId);
+    this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.resizeObserver.disconnect();
     this.controls.dispose();
     this.transformControls.dispose();

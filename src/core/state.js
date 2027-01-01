@@ -27,27 +27,97 @@ export function serializePlane(plane) {
   };
 }
 
+function isFiniteNum(v) {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isFiniteVec3(arr) {
+  return Array.isArray(arr) && arr.length === 3 && arr.every(isFiniteNum);
+}
+
+export function normalizePoint2D(p) {
+  if (Array.isArray(p) && p.length >= 2 && isFiniteNum(p[0]) && isFiniteNum(p[1])) {
+    return { x: p[0], y: p[1] };
+  }
+  if (p && typeof p === 'object' && isFiniteNum(p.x) && isFiniteNum(p.y)) {
+    return { x: p.x, y: p.y };
+  }
+  return null;
+}
+
+export function normalizePoint3D(p) {
+  if (Array.isArray(p) && p.length >= 3 && isFiniteNum(p[0]) && isFiniteNum(p[1]) && isFiniteNum(p[2])) {
+    return { x: p[0], y: p[1], z: p[2] };
+  }
+  if (p && typeof p === 'object' && isFiniteNum(p.x) && isFiniteNum(p.y) && isFiniteNum(p.z)) {
+    return { x: p.x, y: p.y, z: p.z };
+  }
+  return null;
+}
+
 export function deserializePlane(data) {
+  if (!data || !isFiniteVec3(data.origin) || !isFiniteVec3(data.uAxis) || !isFiniteVec3(data.vAxis) || !isFiniteVec3(data.normal)) {
+    return {
+      origin: new THREE.Vector3(0, 0, 0),
+      uAxis: new THREE.Vector3(1, 0, 0),
+      vAxis: new THREE.Vector3(0, 0, -1),
+      normal: new THREE.Vector3(0, 1, 0),
+      label: 'XZ',
+    };
+  }
   const origin = new THREE.Vector3(...data.origin);
-  const uAxis = new THREE.Vector3(...data.uAxis).normalize();
-  const vAxis = new THREE.Vector3(...data.vAxis).normalize();
-  const normal = new THREE.Vector3(...data.normal).normalize();
-  return { origin, uAxis, vAxis, normal, label: data.label || 'Custom' };
+  const uAxis = new THREE.Vector3(...data.uAxis);
+  const vAxis = new THREE.Vector3(...data.vAxis);
+  const normal = new THREE.Vector3(...data.normal);
+  if (uAxis.lengthSq() < 1e-8 || vAxis.lengthSq() < 1e-8 || normal.lengthSq() < 1e-8) {
+    return {
+      origin: new THREE.Vector3(0, 0, 0),
+      uAxis: new THREE.Vector3(1, 0, 0),
+      vAxis: new THREE.Vector3(0, 0, -1),
+      normal: new THREE.Vector3(0, 1, 0),
+      label: 'XZ',
+    };
+  }
+  return {
+    origin,
+    uAxis: uAxis.normalize(),
+    vAxis: vAxis.normalize(),
+    normal: normal.normalize(),
+    label: typeof data.label === 'string' ? data.label : 'Custom',
+  };
 }
 
 export function serializeGeometry(geo) {
   const pos = geo.getAttribute('position');
   const idx = geo.getIndex();
   return {
-    position: pos ? Array.from(pos.array, (v) => Math.round(v * 10000) / 10000) : [],
+    position: pos ? Array.from(pos.array, (v) => (Number.isFinite(v) ? Math.round(v * 10000) / 10000 : 0)) : [],
     index: idx ? Array.from(idx.array) : null,
   };
 }
 
 export function deserializeGeometry(data) {
+  if (!data || !Array.isArray(data.position) || data.position.length < 9 || data.position.length % 3 !== 0) {
+    return null;
+  }
+  for (let i = 0; i < data.position.length; i++) {
+    if (!isFiniteNum(data.position[i])) return null;
+  }
+  const vertCount = data.position.length / 3;
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(data.position || [], 3));
-  if (data.index && data.index.length > 0) {
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(data.position, 3));
+  if (Array.isArray(data.index) && data.index.length > 0) {
+    if (data.index.length % 3 !== 0) {
+      geo.dispose();
+      return null;
+    }
+    for (let i = 0; i < data.index.length; i++) {
+      const vi = data.index[i];
+      if (!Number.isInteger(vi) || vi < 0 || vi >= vertCount) {
+        geo.dispose();
+        return null;
+      }
+    }
     geo.setIndex(data.index);
   }
   const pos = geo.getAttribute('position');
@@ -63,6 +133,125 @@ export function deserializeGeometry(data) {
   geo.computeBoundingBox();
   geo.computeBoundingSphere();
   return geo;
+}
+
+/**
+ * Validates a saved/autosaved snapshot item by item so corrupted entries are skipped
+ * instead of crashing the application boot loop.
+ */
+export function sanitizeSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') {
+    return { valid: false, sketches: [], solids: [], skippedCount: 0 };
+  }
+
+  const rawSketches = Array.isArray(snap.sketches) ? snap.sketches : [];
+  const rawSolids = Array.isArray(snap.solids) ? snap.solids : [];
+  const sketches = [];
+  const solids = [];
+  let skippedCount = 0;
+
+  for (const sk of rawSketches) {
+    try {
+      if (!sk || typeof sk !== 'object' || typeof sk.id !== 'string' || !sk.id) {
+        skippedCount++;
+        continue;
+      }
+      const is3D = Boolean(sk.is3DPolyline);
+      const plane = deserializePlane(sk.plane);
+      if (is3D) {
+        const pts3 = Array.isArray(sk.points3D) ? sk.points3D.map(normalizePoint3D).filter(Boolean) : [];
+        if (pts3.length < 2) {
+          skippedCount++;
+          continue;
+        }
+        sketches.push({
+          ...sk,
+          is3DPolyline: true,
+          points3D: pts3,
+          plane,
+          rawPoints: [],
+          cleanPoints: [],
+          points: [],
+          visible: sk.visible !== false,
+        });
+      } else {
+        const rawPoints = Array.isArray(sk.rawPoints) ? sk.rawPoints.map(normalizePoint2D).filter(Boolean) : [];
+        const cleanPoints = Array.isArray(sk.cleanPoints) ? sk.cleanPoints.map(normalizePoint2D).filter(Boolean) : [];
+        const points = Array.isArray(sk.points) ? sk.points.map(normalizePoint2D).filter(Boolean) : [];
+        const activePts = points.length >= 2 ? points : cleanPoints.length >= 2 ? cleanPoints : rawPoints;
+        if (activePts.length < 2) {
+          skippedCount++;
+          continue;
+        }
+        sketches.push({
+          ...sk,
+          is3DPolyline: false,
+          plane,
+          rawPoints: rawPoints.length >= 2 ? rawPoints : activePts,
+          cleanPoints: cleanPoints.length >= 2 ? cleanPoints : activePts,
+          points: points.length >= 2 ? points : activePts,
+          visible: sk.visible !== false,
+        });
+      }
+    } catch {
+      skippedCount++;
+    }
+  }
+
+  for (const so of rawSolids) {
+    try {
+      if (!so || typeof so !== 'object' || typeof so.id !== 'string' || !so.id) {
+        skippedCount++;
+        continue;
+      }
+      const geometry = deserializeGeometry(so.geometry);
+      if (!geometry) {
+        skippedCount++;
+        continue;
+      }
+      const pos = isFiniteVec3(so.position) ? so.position : [0, 0, 0];
+      const rot = isFiniteVec3(so.rotation) ? so.rotation : [0, 0, 0];
+      const scl = isFiniteVec3(so.scale) && so.scale.every((v) => Math.abs(v) > 1e-4) ? so.scale : [1, 1, 1];
+      solids.push({
+        id: so.id,
+        name: typeof so.name === 'string' && so.name ? so.name : so.id,
+        visible: so.visible !== false,
+        kind: typeof so.kind === 'string' ? so.kind : 'solid',
+        meta: so.meta && typeof so.meta === 'object' ? so.meta : {},
+        position: pos,
+        rotation: rot,
+        scale: scl,
+        geometry,
+      });
+    } catch {
+      skippedCount++;
+    }
+  }
+
+  const camera = snap.camera && isFiniteVec3(snap.camera.position) && isFiniteVec3(snap.camera.target)
+    ? { position: snap.camera.position, target: snap.camera.target }
+    : null;
+
+  const workplane = snap.workplane && typeof snap.workplane === 'object'
+    ? {
+        mode: ['XZ', 'XY', 'YZ', 'auto'].includes(snap.workplane.mode) ? snap.workplane.mode : 'XZ',
+        depthOffset: isFiniteNum(snap.workplane.depthOffset) ? snap.workplane.depthOffset : 0,
+      }
+    : null;
+
+  return {
+    valid: sketches.length > 0 || solids.length > 0,
+    sketches,
+    solids,
+    skippedCount,
+    selectedIds: Array.isArray(snap.selectedIds) ? snap.selectedIds : [],
+    mirror: snap.mirror && typeof snap.mirror === 'object' ? snap.mirror : null,
+    materialMode: ['cad', 'clay', 'wireframe', 'overhang'].includes(snap.materialMode) ? snap.materialMode : null,
+    ghostSketches: snap.ghostSketches !== undefined ? Boolean(snap.ghostSketches) : undefined,
+    camera,
+    workplane,
+    updatedAt: isFiniteNum(snap.updatedAt) ? snap.updatedAt : null,
+  };
 }
 
 export class AppState {

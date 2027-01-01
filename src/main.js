@@ -1,6 +1,6 @@
 import './styles.css';
 import * as THREE from 'three';
-import { AppState, nextId, syncIdCounter, deserializePlane, deserializeGeometry } from './core/state.js';
+import { AppState, nextId, syncIdCounter, sanitizeSnapshot } from './core/state.js';
 import { autoCleanSketch, generatePointsFromParams, ensureCCW } from './sketch/autoClean.js';
 import { createExtrudeGeometry } from './geometry/extrude.js';
 import { createTubeGeometry } from './geometry/tube.js';
@@ -27,6 +27,50 @@ import { InputRouter } from './interaction/inputRouter.js';
 import { loadTemplateData } from './scene/templates.js';
 import { UIController } from './ui/UIController.js';
 
+const BOOT_FLAG_KEY = 'sketch3d_booting';
+
+function showFatalRecoveryOverlay(title, detail) {
+  const overlay = document.getElementById('fatal-recovery-overlay');
+  const titleEl = document.getElementById('fatal-title');
+  const detailEl = document.getElementById('fatal-detail');
+  if (titleEl && title) titleEl.textContent = title;
+  if (detailEl) detailEl.textContent = String(detail || 'Unknown error');
+  if (overlay) overlay.hidden = false;
+}
+
+function hideFatalRecoveryOverlay() {
+  const overlay = document.getElementById('fatal-recovery-overlay');
+  if (overlay) overlay.hidden = true;
+}
+
+async function clearAllPersistence() {
+  try {
+    sessionStorage.removeItem(BOOT_FLAG_KEY);
+  } catch {}
+  try {
+    if (typeof indexedDB !== 'undefined' && indexedDB) {
+      await new Promise((resolve) => {
+        const req = indexedDB.deleteDatabase('freeform-3d-cad');
+        req.onsuccess = () => resolve();
+        req.onerror = () => resolve();
+        req.onblocked = () => resolve();
+      });
+    }
+  } catch {}
+  try {
+    if (typeof caches !== 'undefined' && caches.keys) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch {}
+  try {
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister()));
+    }
+  } catch {}
+}
+
 class SketchCADApp {
   constructor() {
     this.state = new AppState();
@@ -45,6 +89,17 @@ class SketchCADApp {
         this.refreshUI();
       },
       onCommitSketchDimension: (id, v1, field, v2) => this.resizeSelectedSketchDimension(id, v1, field, v2),
+      onContextLost: () => {
+        showFatalRecoveryOverlay(
+          'WebGL Bağlamı Kaybedildi',
+          'Tarayıcı bellek baskısı veya arka plana alma nedeniyle 3D grafik bağlamını durdurdu.'
+        );
+      },
+      onContextRestored: () => {
+        hideFatalRecoveryOverlay();
+        this.refreshUI();
+        this.ui.showToast('3D grafik bağlamı geri yüklendi.');
+      },
     });
 
     this.inputRouter = new InputRouter(canvas, this.sceneMgr.camera, this.sceneMgr.controls, this.sceneMgr.workplane, {
@@ -140,34 +195,86 @@ class SketchCADApp {
   }
 
   async bootSession() {
-    const saved = await this.autosave.load();
-    const hasContent = saved && ((saved.sketches && saved.sketches.length > 0) || (saved.solids && saved.solids.length > 0));
-    if (hasContent) {
-      this.loadSnapshot(saved);
-      if (saved.workplane) {
-        this.state.planeMode = saved.workplane.mode || 'XZ';
-        this.state.depthOffset = saved.workplane.depthOffset || 0;
-        this.sceneMgr.workplane.setMode(this.state.planeMode);
-        this.sceneMgr.workplane.setDepthOffset(this.state.depthOffset);
-      }
-      if (saved.camera?.position && saved.camera?.target) {
-        this.sceneMgr.camera.position.set(...saved.camera.position);
-        this.sceneMgr.controls.target.set(...saved.camera.target);
-        this.sceneMgr.controls.update();
-      }
+    let previousBootCrashed = false;
+    try {
+      previousBootCrashed = sessionStorage.getItem(BOOT_FLAG_KEY) === '1';
+      sessionStorage.setItem(BOOT_FLAG_KEY, '1');
+    } catch {}
+
+    if (previousBootCrashed) {
+      await this.autosave.clear().catch(() => {});
+      this.loadTemplate('bracket', false);
       this.state.selectedIds = [];
-      this.state.history = [];
-      this.state.historyIndex = -1;
-      this.state.pushHistory();
       this.refreshUI();
-      this.ui.updateAutosaveStatus(saved.updatedAt);
-      this.ui.showRecoveryBanner(5000);
+      try {
+        sessionStorage.removeItem(BOOT_FLAG_KEY);
+      } catch {}
+      this.ui.showToast('Önceki oturum bozuk olduğu için sıfırlandı', 5000);
+      return;
+    }
+
+    try {
+      const saved = await this.autosave.load();
+      const hasRawContent = saved && ((Array.isArray(saved.sketches) && saved.sketches.length > 0) || (Array.isArray(saved.solids) && saved.solids.length > 0));
+      if (hasRawContent) {
+        const clean = this.loadSnapshot(saved);
+        if (clean && clean.valid) {
+          if (clean.workplane) {
+            this.state.planeMode = clean.workplane.mode;
+            this.state.depthOffset = clean.workplane.depthOffset;
+            this.sceneMgr.workplane.setMode(this.state.planeMode);
+            this.sceneMgr.workplane.setDepthOffset(this.state.depthOffset);
+          }
+          if (clean.camera) {
+            this.sceneMgr.camera.position.set(...clean.camera.position);
+            this.sceneMgr.controls.target.set(...clean.camera.target);
+            this.sceneMgr.controls.update();
+          }
+          this.state.selectedIds = [];
+          this.state.history = [];
+          this.state.historyIndex = -1;
+          this.state.pushHistory();
+          this.refreshUI();
+          this.ui.updateAutosaveStatus(clean.updatedAt);
+          if (clean.skippedCount > 0) {
+            this.ui.showToast(`Son oturum kurtarıldı (${clean.skippedCount} bozuk öğe atlandı).`, 5000);
+          } else {
+            this.ui.showRecoveryBanner(5000);
+          }
+          try {
+            sessionStorage.removeItem(BOOT_FLAG_KEY);
+          } catch {}
+          return;
+        }
+        // Corrupted payload with zero recoverable items -> clear and start clean
+        await this.autosave.clear().catch(() => {});
+        this.loadTemplate('bracket', false);
+        this.state.selectedIds = [];
+        this.refreshUI();
+        try {
+          sessionStorage.removeItem(BOOT_FLAG_KEY);
+        } catch {}
+        this.ui.showToast('Önceki oturum bozuk olduğu için sıfırlandı', 5000);
+        return;
+      }
+    } catch {
+      await this.autosave.clear().catch(() => {});
+      this.loadTemplate('bracket', false);
+      this.state.selectedIds = [];
+      this.refreshUI();
+      try {
+        sessionStorage.removeItem(BOOT_FLAG_KEY);
+      } catch {}
+      this.ui.showToast('Önceki oturum bozuk olduğu için sıfırlandı', 5000);
       return;
     }
 
     this.loadTemplate('bracket', false);
     this.state.selectedIds = [];
     this.refreshUI();
+    try {
+      sessionStorage.removeItem(BOOT_FLAG_KEY);
+    } catch {}
   }
 
   getAutosavePayload() {
@@ -1002,45 +1109,44 @@ class SketchCADApp {
   }
 
   loadSnapshot(snap) {
-    if (!snap) return;
+    const clean = sanitizeSnapshot(snap);
+    if (!clean.valid && (!Array.isArray(snap?.sketches) || !Array.isArray(snap?.solids))) {
+      return clean;
+    }
+
     for (const s of this.state.solids.values()) s.geometry.dispose();
     this.state.sketches.clear();
     this.state.solids.clear();
 
     const allIds = [];
-    for (const sk of snap.sketches || []) {
+    for (const sk of clean.sketches) {
       allIds.push(sk.id);
-      this.state.sketches.set(sk.id, {
-        ...sk,
-        plane: deserializePlane(sk.plane),
-        rawPoints: (sk.rawPoints || []).map(([x, y]) => ({ x, y })),
-        cleanPoints: (sk.cleanPoints || []).map(([x, y]) => ({ x, y })),
-        points: (sk.points || []).map(([x, y]) => ({ x, y })),
-      });
+      this.state.sketches.set(sk.id, sk);
     }
-    for (const so of snap.solids || []) {
+    for (const so of clean.solids) {
       allIds.push(so.id);
       this.state.solids.set(so.id, {
         id: so.id,
         name: so.name,
-        visible: so.visible !== false,
+        visible: so.visible,
         kind: so.kind,
-        meta: so.meta || {},
-        position: new THREE.Vector3(...(so.position || [0, 0, 0])),
-        rotation: new THREE.Euler(...(so.rotation || [0, 0, 0])),
-        scale: new THREE.Vector3(...(so.scale || [1, 1, 1])),
-        geometry: deserializeGeometry(so.geometry),
+        meta: so.meta,
+        position: new THREE.Vector3(...so.position),
+        rotation: new THREE.Euler(...so.rotation),
+        scale: new THREE.Vector3(...so.scale),
+        geometry: so.geometry,
       });
     }
     syncIdCounter(allIds);
-    this.state.selectedIds = (snap.selectedIds || []).filter((id) => this.state.sketches.has(id) || this.state.solids.has(id));
-    if (snap.mirror) {
-      this.state.mirror = { ...snap.mirror };
+    this.state.selectedIds = clean.selectedIds.filter((id) => this.state.sketches.has(id) || this.state.solids.has(id));
+    if (clean.mirror) {
+      this.state.mirror = { ...this.state.mirror, ...clean.mirror };
       this.sceneMgr.updateMirrorVisuals(this.state.mirror);
     }
-    if (snap.materialMode) this.state.materialMode = snap.materialMode;
-    if (snap.ghostSketches !== undefined) this.state.ghostSketches = Boolean(snap.ghostSketches);
+    if (clean.materialMode) this.state.materialMode = clean.materialMode;
+    if (clean.ghostSketches !== undefined) this.state.ghostSketches = clean.ghostSketches;
     this.refreshUI();
+    return clean;
   }
 
   undo() {
@@ -1381,4 +1487,35 @@ class SketchCADApp {
   }
 }
 
-window.sketchCAD = new SketchCADApp();
+// Wire global error recovery shield & emergency ?reset=1 escape hatch
+document.getElementById('btn-fatal-reset')?.addEventListener('click', async () => {
+  await clearAllPersistence();
+  const cleanUrl = window.location.pathname;
+  window.location.replace(cleanUrl);
+});
+
+window.addEventListener('error', (e) => {
+  // Ignore benign cross-origin script errors without detail
+  if (e?.message === 'Script error.') return;
+  showFatalRecoveryOverlay('Uygulama Hatası', e?.error?.stack || e?.message || 'Beklenmeyen hata');
+});
+
+window.addEventListener('unhandledrejection', (e) => {
+  showFatalRecoveryOverlay('Beklenmeyen İşlem Hatası', e?.reason?.stack || e?.reason?.message || String(e?.reason));
+});
+
+async function bootstrap() {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('reset') === '1') {
+    await clearAllPersistence();
+    window.location.replace(window.location.pathname);
+    return;
+  }
+  try {
+    window.sketchCAD = new SketchCADApp();
+  } catch (err) {
+    showFatalRecoveryOverlay('Başlatma Hatası', err?.stack || err?.message || String(err));
+  }
+}
+
+bootstrap();
