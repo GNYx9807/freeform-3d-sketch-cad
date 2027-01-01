@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { intersectWorkplaneSafe } from './workplane.js';
 
 /**
  * Tablet-first input router separating stylus/drawing from touch/camera orbiting.
@@ -128,6 +129,8 @@ export class InputRouter {
         this.drawingPointerType = event.pointerType;
         this.activePointerId = event.pointerId;
         this.controls.enabled = false;
+        this.cb.onStrokeDrawingStateChange?.(true);
+        this.cb.onGrazingAngleChange?.(false);
         this.rawPoints2D = [this.workplane.projectPointTo2D(snapHit.point, this.strokePlane)];
         this.canvas.setPointerCapture?.(event.pointerId);
         this.cb.onStrokeStart?.(snapHit.point, this.strokePlane);
@@ -152,15 +155,18 @@ export class InputRouter {
       }
 
       this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
-      const hitPt = new THREE.Vector3();
-      if (!this.raycaster.ray.intersectPlane(this.strokeThreePlane, hitPt)) {
+      const safeHit = intersectWorkplaneSafe(this.raycaster.ray, this.strokePlane, { maxDistMm: 500 });
+      this.cb.onGrazingAngleChange?.(safeHit.grazing);
+      if (!safeHit.point) {
         return;
       }
+      const hitPt = safeHit.point;
 
       this.drawing = true;
       this.drawingPointerType = event.pointerType;
       this.activePointerId = event.pointerId;
       this.controls.enabled = false;
+      this.cb.onStrokeDrawingStateChange?.(true);
       this.rawPoints2D = [this.workplane.projectPointTo2D(hitPt, this.strokePlane)];
       this.canvas.setPointerCapture?.(event.pointerId);
       this.cb.onStrokeStart?.(hitPt, this.strokePlane);
@@ -193,17 +199,20 @@ export class InputRouter {
       if (snapAllowed) {
         this.raycaster.setFromCamera(this.ndc, this.camera);
         if (snapHit) {
+          this.cb.onGrazingAngleChange?.(false);
           this.cb.onHoverPoint?.(snapHit.point, this.workplane.getActivePlane().normal, false);
         } else {
-          const hitPt = new THREE.Vector3();
           const plane = this.workplane.getActivePlane();
-          if (this.raycaster.ray.intersectPlane(this.workplane.getThreePlane(plane), hitPt)) {
-            this.cb.onHoverPoint?.(hitPt, plane.normal, true);
+          const safeHit = intersectWorkplaneSafe(this.raycaster.ray, plane, { maxDistMm: 500 });
+          this.cb.onGrazingAngleChange?.(safeHit.grazing);
+          if (safeHit.point) {
+            this.cb.onHoverPoint?.(safeHit.point, plane.normal, true);
           } else {
             this.cb.onHoverLeave?.();
           }
         }
       } else {
+        this.cb.onGrazingAngleChange?.(false);
         this.cb.onHoverLeave?.();
       }
       return;
@@ -215,10 +224,14 @@ export class InputRouter {
     if (snapHit) {
       hitPt.copy(snapHit.point);
       this.endSnapPoint = snapHit.point.clone();
+      this.cb.onGrazingAngleChange?.(false);
     } else {
       this.endSnapPoint = null;
       this.raycaster.setFromCamera(this.ndc, this.camera);
-      if (!this.raycaster.ray.intersectPlane(this.strokeThreePlane, hitPt)) return;
+      const safeHit = intersectWorkplaneSafe(this.raycaster.ray, this.strokePlane, { maxDistMm: 500 });
+      this.cb.onGrazingAngleChange?.(safeHit.grazing);
+      if (!safeHit.point) return;
+      hitPt.copy(safeHit.point);
     }
 
     const p2 = this.workplane.projectPointTo2D(hitPt, this.strokePlane);
@@ -252,6 +265,7 @@ export class InputRouter {
       this.startSnapPoint = null;
       this.endSnapPoint = null;
       this.controls.enabled = true;
+      this.cb.onStrokeDrawingStateChange?.(false);
       this.cb.clearSnapIndicator?.();
       this.canvas.releasePointerCapture?.(event.pointerId);
       if (pts.length >= 2) {
@@ -296,6 +310,7 @@ export class InputRouter {
     this.startSnapPoint = null;
     this.endSnapPoint = null;
     this.rawPoints2D = [];
+    this.cb.onStrokeDrawingStateChange?.(false);
     this.cb.clearSnapIndicator?.();
     this.cb.onStrokeCancel?.();
   }

@@ -35,6 +35,10 @@
         width: 100%; min-height: 44px; border: 1px solid #60a5fa; border-radius: 10px;
         background: #2563eb; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer;
       }
+      #fatal-recovery-overlay button.secondary-reset {
+        margin-top: 8px; min-height: 36px; border-color: #475569;
+        background: transparent; color: #94a3b8; font-size: 12px; font-weight: 500;
+      }
     </style>
   </head>
   <body>
@@ -48,7 +52,8 @@
         <span role="separator" aria-orientation="vertical"></span>
 
         <div class="topbar-group" role="group" aria-label="Workplane">
-          <button type="button" class="pill-btn" data-plane="XZ" aria-pressed="true" title="Floor plane (XZ)">XZ</button>
+          <button type="button" class="pill-btn" data-plane="auto" aria-pressed="true" title="Smart Auto-Plane (±12° hysteresis)">Auto</button>
+          <button type="button" class="pill-btn" data-plane="XZ" aria-pressed="false" title="Floor plane (XZ)">XZ</button>
           <button type="button" class="pill-btn" data-plane="XY" aria-pressed="false" title="Front plane (XY)">XY</button>
           <button type="button" class="pill-btn" data-plane="YZ" aria-pressed="false" title="Side plane (YZ)">YZ</button>
           <button type="button" class="pill-btn look-btn" id="btn-look-at-plane" title="Look perpendicular to active workplane (V)">Look (V)</button>
@@ -82,7 +87,6 @@
               <div class="popover-section">
                 <span class="popover-heading">Sketch &amp; Plane</span>
                 <div class="popover-row">
-                  <button type="button" class="pill-btn" data-plane="auto" aria-pressed="false" title="Auto-align workplane to camera (±12° hysteresis)">Auto-Plane</button>
                   <button type="button" class="pill-btn" id="btn-snap-toggle" aria-pressed="true" title="3D Endpoint / Midpoint Snap (Shift+S)">3D Snap</button>
                   <button type="button" class="pill-btn" id="btn-chain-toggle" aria-pressed="true" title="Auto-Chain connected lines into 3D polylines">Chain</button>
                 </div>
@@ -377,6 +381,14 @@
           </div>
         </div>
 
+        <div id="grazing-banner" class="import-unit-banner" hidden>
+          <span>Dar bakış açısı — çizim hassasiyeti için:</span>
+          <div class="unit-btn-row">
+            <button type="button" class="xs-btn" id="btn-grazing-auto">Auto</button>
+            <button type="button" class="xs-btn" id="btn-grazing-look">Dik Bak (V)</button>
+          </div>
+        </div>
+
         <div id="status-toast" class="status-toast" role="status" aria-live="polite"></div>
       </main>
     </div>
@@ -386,7 +398,8 @@
         <h1 id="fatal-title">Görüntüleme Hatası Algılandı</h1>
         <p id="fatal-desc">Uygulama beklenmeyen bir hata veya WebGL bağlam kaybı nedeniyle durdu. Oturumu sıfırlayıp temiz başlatabilirsiniz.</p>
         <pre id="fatal-detail"></pre>
-        <button type="button" id="btn-fatal-reset">Oturumu Sıfırla ve Yeniden Başlat</button>
+        <button type="button" id="btn-fatal-keep-reload">Çizimi Koruyarak Yenile</button>
+        <button type="button" id="btn-fatal-reset" class="secondary-reset">Oturumu Sıfırla ve Yeniden Başlat</button>
       </div>
     </div>
 

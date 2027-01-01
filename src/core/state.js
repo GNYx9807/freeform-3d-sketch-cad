@@ -263,7 +263,7 @@ export class AppState {
     this.transformMode = 'translate';
     this.pushPullOp = 'new'; // 'new' | 'union' | 'subtract'
     this.fingerDraw = false;
-    this.planeMode = 'XZ'; // 'XZ' (default) | 'XY' | 'YZ' | 'auto'
+    this.planeMode = 'auto'; // Default smart Auto-Plane ('auto' | 'XZ' | 'XY' | 'YZ')
     this.depthOffset = 0;
     this.mirror = { x: false, y: false, z: false, merge: false };
     this.materialMode = 'cad';

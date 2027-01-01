@@ -27,27 +27,86 @@ export function computeAlignedPlaneOffset(worldPoint, planeNormal) {
   return p.dot(n.clone().normalize());
 }
 
+export const PLANE_DISPLAY_NAMES = {
+  XZ: 'Zemin XZ',
+  XY: 'Ön XY',
+  YZ: 'Yan YZ',
+};
+
 /**
- * Picks the dominant auto-plane with angular hysteresis (default ±12° around 45°),
- * preventing XZ <-> XY <-> YZ flickering when orbiting near diagonal angles.
+ * Picks the dominant auto-plane with pitch threshold (>= 35° -> XZ floor)
+ * and ±12° angular hysteresis to prevent XZ <-> XY <-> YZ flickering.
  */
 export function pickAutoPlaneWithHysteresis(cameraDir, currentKey = 'XZ', hysteresisDeg = 12) {
   const ax = Math.abs(cameraDir.x);
   const ay = Math.abs(cameraDir.y);
   const az = Math.abs(cameraDir.z);
+  const horiz = Math.hypot(ax, az);
+  const pitchDeg = (Math.atan2(ay, Math.max(horiz, 1e-6)) * 180) / Math.PI;
 
-  const scores = { XZ: ay, XY: az, YZ: ax };
-  let bestKey = 'XZ';
-  if (ay >= ax && ay >= az) bestKey = 'XZ';
-  else if (az >= ax && az >= ay) bestKey = 'XY';
-  else bestKey = 'YZ';
+  let bestKey;
+  if (currentKey === 'XZ') {
+    // Stay on XZ until pitch drops below 35 - hysteresis (23°)
+    if (pitchDeg >= 35 - hysteresisDeg) {
+      return 'XZ';
+    }
+    bestKey = az >= ax ? 'XY' : 'YZ';
+  } else {
+    // Switch back to XZ when looking down sharply enough (pitch >= 35°)
+    if (pitchDeg >= 35) {
+      return 'XZ';
+    }
+    bestKey = az >= ax ? 'XY' : 'YZ';
+  }
 
   if (bestKey === currentKey) return currentKey;
 
-  const curVal = scores[currentKey] ?? 0;
-  const bestVal = scores[bestKey] ?? 0;
-  const angleDeg = (Math.atan2(bestVal, Math.max(curVal, 1e-6)) * 180) / Math.PI;
-  return angleDeg > 45 + hysteresisDeg ? bestKey : currentKey;
+  // Switching between vertical planes (XY <-> YZ) uses ±12° yaw hysteresis around 45°
+  if ((currentKey === 'XY' || currentKey === 'YZ') && (bestKey === 'XY' || bestKey === 'YZ')) {
+    const curVal = currentKey === 'XY' ? az : ax;
+    const bestVal = bestKey === 'XY' ? az : ax;
+    const yawAngleDeg = (Math.atan2(bestVal, Math.max(curVal, 1e-6)) * 180) / Math.PI;
+    return yawAngleDeg > 45 + hysteresisDeg ? bestKey : currentKey;
+  }
+
+  return bestKey;
+}
+
+/**
+ * Safe grazing-angle ray-to-workplane intersection:
+ * - sinAngle < 0.10: rejects intersection (returns { point: null, grazing: true, clamped: false })
+ * - sinAngle < 0.21 or distance > maxDistMm: clamps point inside `maxDistMm` radius around plane origin
+ */
+export function intersectWorkplaneSafe(ray, planeDef, options = {}) {
+  const maxDistMm = options.maxDistMm ?? 500;
+  const normal = planeDef.normal.clone().normalize();
+  const sinAngle = Math.abs(ray.direction.dot(normal));
+
+  if (sinAngle < 0.10) {
+    return { point: null, grazing: true, clamped: false, sinAngle };
+  }
+
+  const threePlane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, planeDef.origin);
+  const hit = new THREE.Vector3();
+  if (!ray.intersectPlane(threePlane, hit)) {
+    return { point: null, grazing: true, clamped: false, sinAngle };
+  }
+
+  const offset = new THREE.Vector3().subVectors(hit, planeDef.origin);
+  const dist = offset.length();
+  let clamped = false;
+  if (dist > maxDistMm) {
+    offset.setLength(maxDistMm);
+    hit.copy(planeDef.origin).add(offset);
+    clamped = true;
+  }
+
+  return {
+    point: hit,
+    grazing: sinAngle < 0.21 || clamped,
+    clamped,
+    sinAngle,
+  };
 }
 
 /**
@@ -66,7 +125,7 @@ export function computeLookAtPlaneCameraPose(plane, distance = 160) {
 export class WorkplaneManager {
   constructor(scene) {
     this.scene = scene;
-    this.mode = 'XZ'; // Default fixed floor plane ('XZ' | 'XY' | 'YZ' | 'auto')
+    this.mode = 'auto'; // Default smart Auto-Plane ('auto' | 'XZ' | 'XY' | 'YZ')
     this.depthOffset = 0;
     this.activeKey = 'XZ';
     this.surfaceLock = null; // { origin, uAxis, vAxis, normal, label }
@@ -80,6 +139,22 @@ export class WorkplaneManager {
     this.grid.material.opacity = 0.48;
     this.grid.material.depthWrite = false;
     this.group.add(this.grid);
+
+    // Subtle glowing border frame around active workplane
+    const borderPts = [
+      new THREE.Vector3(-120, 0.08, -120),
+      new THREE.Vector3(120, 0.08, -120),
+      new THREE.Vector3(120, 0.08, 120),
+      new THREE.Vector3(-120, 0.08, 120),
+    ];
+    const borderGeo = new THREE.BufferGeometry().setFromPoints(borderPts);
+    const borderMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.78,
+    });
+    this.borderFrame = new THREE.LineLoop(borderGeo, borderMat);
+    this.group.add(this.borderFrame);
 
     // Subtle translucent plane fill
     const planeGeo = new THREE.PlaneGeometry(240, 240);
@@ -185,12 +260,13 @@ export class WorkplaneManager {
     const origin = includeDepthOffset
       ? normal.clone().multiplyScalar(this.depthOffset)
       : new THREE.Vector3(0, 0, 0);
+    const display = PLANE_DISPLAY_NAMES[preset.label] || preset.label;
     return {
       origin,
       uAxis: preset.uAxis.clone(),
       vAxis: preset.vAxis.clone(),
       normal,
-      label: this.mode === 'auto' ? `Auto (${preset.label})` : preset.label,
+      label: this.mode === 'auto' ? `Auto · ${display}` : display,
     };
   }
 
@@ -213,9 +289,27 @@ export class WorkplaneManager {
     const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), p.normal);
     this.group.quaternion.copy(q);
 
-    // Highlight grid amber when locked to a solid surface
+    // Highlight grid amber when locked to a solid surface, cyan when Auto, blue when manual
     const isSurface = Boolean(this.surfaceLock);
-    this.planeMesh.material.color.setHex(isSurface ? 0xf59e0b : 0x3b82f6);
+    const color = isSurface ? 0xf59e0b : this.mode === 'auto' ? 0x38bdf8 : 0x3b82f6;
+    this.planeMesh.material.color.setHex(color);
     this.planeMesh.material.opacity = isSurface ? 0.09 : 0.045;
+    if (this.borderFrame) {
+      this.borderFrame.material.color.setHex(color);
+    }
+  }
+
+  dispose() {
+    this.grid.geometry?.dispose();
+    this.grid.material?.dispose();
+    this.borderFrame?.geometry?.dispose();
+    this.borderFrame?.material?.dispose();
+    this.planeMesh.geometry?.dispose();
+    this.planeMesh.material?.dispose();
+    this.normalArrow.line?.geometry?.dispose();
+    this.normalArrow.line?.material?.dispose();
+    this.normalArrow.cone?.geometry?.dispose();
+    this.normalArrow.cone?.material?.dispose();
+    this.scene.remove(this.group);
   }
 }

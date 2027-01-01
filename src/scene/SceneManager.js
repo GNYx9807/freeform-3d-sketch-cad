@@ -22,24 +22,35 @@ export class SceneManager {
     this.camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.5, 5000);
     this.camera.position.set(115, 95, 130);
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.max(1, Math.min(window.devicePixelRatio || 1, 2)));
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: false,
+    });
+    const isCoarse = Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+    const maxPixelRatio = isCoarse ? 1.5 : 2;
+    this.renderer.setPixelRatio(Math.max(1, Math.min(window.devicePixelRatio || 1, maxPixelRatio)));
     this.renderer.setSize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight, false);
     this.contextLost = false;
+    this.needsRender = true;
+    this.isDrawingStroke = false;
+    this.rafId = null;
+    this.animate = this.animate.bind(this);
 
     this.handleContextLost = (e) => {
       e.preventDefault();
       this.contextLost = true;
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
       this.cb.onContextLost?.();
     };
     this.handleContextRestored = () => {
       this.contextLost = false;
       this.cb.onContextRestored?.();
-      if (!this.rafId) {
-        this.rafId = requestAnimationFrame(this.animate);
-      }
+      this.requestRender();
     };
     canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
     canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
@@ -81,6 +92,10 @@ export class SceneManager {
         this.cameraAnim = null;
         this.camera.up.set(0, 1, 0);
       }
+      this.requestRender();
+    });
+    this.controls.addEventListener('change', () => {
+      this.requestRender();
     });
 
     // TransformControls (Three.js r179+: add .getHelper() to scene, NOT transformControls directly)
@@ -97,6 +112,7 @@ export class SceneManager {
     });
     this.transformControls.addEventListener('objectChange', () => {
       this.cb.onTransformChange?.();
+      this.requestRender();
     });
 
     this.workplane = new WorkplaneManager(this.scene);
@@ -127,8 +143,18 @@ export class SceneManager {
 
     this.sketchObjects = new Map();
     this.solidMeshes = new Map();
-    this.previewLine = null;
     this.raycaster = new THREE.Raycaster();
+
+    // Reusable pre-allocated live stroke preview buffer (zero per-frame geometry allocation)
+    this.previewMaxPoints = 2048;
+    const previewGeo = new THREE.BufferGeometry();
+    previewGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(this.previewMaxPoints * 3), 3));
+    previewGeo.setDrawRange(0, 0);
+    const previewMat = new THREE.LineBasicMaterial({ color: 0xfbbf24 });
+    this.previewLine = new THREE.Line(previewGeo, previewMat);
+    this.previewLine.visible = false;
+    this.previewLine.frustumCulled = false;
+    this.scene.add(this.previewLine);
 
     // Resize handling
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -136,10 +162,7 @@ export class SceneManager {
       this.resizeObserver.observe(canvas.parentElement);
     }
     this.resize();
-
-    this.rafId = null;
-    this.animate = this.animate.bind(this);
-    this.rafId = requestAnimationFrame(this.animate);
+    this.requestRender();
   }
 
   createMirrorPlaneMesh(color, euler) {
@@ -171,6 +194,15 @@ export class SceneManager {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);
+    this.requestRender();
+  }
+
+  requestRender() {
+    if (this.contextLost) return;
+    this.needsRender = true;
+    if (!this.rafId) {
+      this.rafId = requestAnimationFrame(this.animate);
+    }
   }
 
   /**
@@ -189,6 +221,7 @@ export class SceneManager {
       this.camera.up.copy(pose.up);
       this.camera.lookAt(pose.target);
       this.controls.update();
+      this.requestRender();
       return pose;
     }
 
@@ -202,12 +235,15 @@ export class SceneManager {
       fromUp: this.camera.up.clone(),
       toUp: pose.up,
     };
+    this.requestRender();
     return pose;
   }
 
   animate() {
+    this.rafId = null;
     if (this.contextLost) return;
-    this.rafId = requestAnimationFrame(this.animate);
+
+    let keepGoing = false;
     if (this.cameraAnim) {
       const a = this.cameraAnim;
       const t = Math.min(1, (performance.now() - a.startTime) / a.durationMs);
@@ -216,36 +252,62 @@ export class SceneManager {
       this.controls.target.lerpVectors(a.fromTarget, a.toTarget, ease);
       this.camera.up.lerpVectors(a.fromUp, a.toUp, ease).normalize();
       if (t >= 1) this.cameraAnim = null;
+      else keepGoing = true;
+      this.needsRender = true;
     }
+
+    // Check damping motion
+    const prevCamPos = this._prevCamPos || (this._prevCamPos = this.camera.position.clone());
+    const prevTarget = this._prevTarget || (this._prevTarget = this.controls.target.clone());
     this.controls.update();
-    if (this.workplane.updateFromCamera(this.camera)) {
-      this.cb.onWorkplaneChange?.(this.workplane.getActivePlane().label);
+    if (prevCamPos.distanceToSquared(this.camera.position) > 1e-6 || prevTarget.distanceToSquared(this.controls.target) > 1e-6) {
+      prevCamPos.copy(this.camera.position);
+      prevTarget.copy(this.controls.target);
+      this.needsRender = true;
+      keepGoing = true;
     }
-    this.measureTool.updateLabelPosition(this.canvas);
-    this.liveDim.updatePosition();
-    this.reticle.updateLabelPosition();
-    this.renderer.render(this.scene, this.camera);
+
+    // Auto-Plane updates only when NOT actively drawing a stroke
+    if (!this.isDrawingStroke && this.workplane.updateFromCamera(this.camera)) {
+      this.cb.onWorkplaneChange?.(this.workplane.getActivePlane().label);
+      this.needsRender = true;
+    }
+
+    if (this.needsRender) {
+      this.needsRender = false;
+      this.measureTool.updateLabelPosition(this.canvas);
+      this.liveDim.updatePosition();
+      this.reticle.updateLabelPosition();
+      this.renderer.render(this.scene, this.camera);
+    }
+
+    if (keepGoing) {
+      this.rafId = requestAnimationFrame(this.animate);
+    }
   }
 
   updateLiveStroke(points2D, plane) {
-    if (this.previewLine) {
-      this.scene.remove(this.previewLine);
-      this.previewLine.geometry.dispose();
-      this.previewLine = null;
+    if (!points2D || points2D.length < 2) {
+      this.clearLiveStroke();
+      return;
     }
-    if (!points2D || points2D.length < 2) return;
-    const pts3 = points2D.map((p) => plane2DTo3D(p, plane));
-    const geo = new THREE.BufferGeometry().setFromPoints(pts3);
-    const mat = new THREE.LineBasicMaterial({ color: 0xfbbf24, linewidth: 2 });
-    this.previewLine = new THREE.Line(geo, mat);
-    this.scene.add(this.previewLine);
+    const count = Math.min(points2D.length, this.previewMaxPoints);
+    const posAttr = this.previewLine.geometry.getAttribute('position');
+    for (let i = 0; i < count; i++) {
+      const p = plane2DTo3D(points2D[i], plane);
+      posAttr.setXYZ(i, p.x, p.y, p.z);
+    }
+    posAttr.needsUpdate = true;
+    this.previewLine.geometry.setDrawRange(0, count);
+    this.previewLine.visible = true;
+    this.requestRender();
   }
 
   clearLiveStroke() {
     if (this.previewLine) {
-      this.scene.remove(this.previewLine);
-      this.previewLine.geometry.dispose();
-      this.previewLine = null;
+      this.previewLine.visible = false;
+      this.previewLine.geometry.setDrawRange(0, 0);
+      this.requestRender();
     }
   }
 
@@ -292,6 +354,7 @@ export class SceneManager {
         this.sketchObjects.delete(id);
       }
     }
+    this.requestRender();
   }
 
   syncSolids(solidsMap, selectedIds, materialMode, transformMode, tool) {
@@ -309,6 +372,7 @@ export class SceneManager {
       } else {
         mesh.userData.name = solid.name;
         if (mesh.geometry !== solid.geometry) {
+          mesh.geometry.dispose?.();
           mesh.geometry = solid.geometry;
         }
         mesh.material = getSolidMaterial(materialMode, isSelected);
@@ -326,6 +390,7 @@ export class SceneManager {
           this.transformControls.detach();
         }
         this.solidsGroup.remove(mesh);
+        mesh.geometry?.dispose?.();
         this.solidMeshes.delete(id);
       }
     }
@@ -343,6 +408,7 @@ export class SceneManager {
     } else {
       this.transformControls.detach();
     }
+    this.requestRender();
   }
 
   syncPushPullHandle(sketchesMap, selectedIds) {
@@ -485,6 +551,13 @@ export class SceneManager {
     cancelAnimationFrame(this.rafId);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
+    this.previewLine?.geometry?.dispose();
+    this.previewLine?.material?.dispose();
+    this.workplane?.dispose?.();
+    Object.values(this.mirrorPlanes).forEach((m) => {
+      m.geometry?.dispose();
+      m.material?.dispose();
+    });
     this.resizeObserver.disconnect();
     this.controls.dispose();
     this.transformControls.dispose();

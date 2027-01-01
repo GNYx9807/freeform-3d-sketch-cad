@@ -90,14 +90,16 @@ class SketchCADApp {
       },
       onCommitSketchDimension: (id, v1, field, v2) => this.resizeSelectedSketchDimension(id, v1, field, v2),
       onContextLost: () => {
+        this.autosave?.flush?.();
         showFatalRecoveryOverlay(
           'WebGL Bağlamı Kaybedildi',
-          'Tarayıcı bellek baskısı veya arka plana alma nedeniyle 3D grafik bağlamını durdurdu.'
+          'Tarayıcı bellek baskısı veya arka plana alma nedeniyle 3D grafik bağlamını durdurdu. Çiziminiz otomatik kaydedildi.'
         );
       },
       onContextRestored: () => {
         hideFatalRecoveryOverlay();
         this.refreshUI();
+        this.sceneMgr.requestRender();
         this.ui.showToast('3D grafik bağlamı geri yüklendi.');
       },
     });
@@ -123,9 +125,18 @@ class SketchCADApp {
       clearSnapIndicator: () => this.sceneMgr.snapMgr.clear(),
       onHoverPoint: (worldPt, planeNormal, showRing) => {
         this.sceneMgr.reticle.update(worldPt, planeNormal, { showRing });
+        this.sceneMgr.requestRender();
       },
       onHoverLeave: () => {
         this.sceneMgr.reticle.hide();
+        this.sceneMgr.requestRender();
+      },
+      onStrokeDrawingStateChange: (isDrawing) => {
+        this.sceneMgr.isDrawingStroke = isDrawing;
+      },
+      onGrazingAngleChange: (isGrazing) => {
+        const banner = document.getElementById('grazing-banner');
+        if (banner) banner.hidden = !isGrazing;
       },
       onWorkplaneDepthAligned: (offsetMm) => {
         this.state.depthOffset = offsetMm;
@@ -300,8 +311,8 @@ class SketchCADApp {
     this.state.selectedIds = [];
     this.state.ghostSketches = false;
     this.state.depthOffset = 0;
-    this.state.planeMode = 'XZ';
-    this.sceneMgr.workplane.setMode('XZ');
+    this.state.planeMode = 'auto';
+    this.sceneMgr.workplane.setMode('auto');
     this.sceneMgr.workplane.setDepthOffset(0);
     this.state.history = [];
     this.state.historyIndex = -1;
@@ -1487,7 +1498,27 @@ class SketchCADApp {
   }
 }
 
+// Wire grazing banner quick-fix buttons
+document.getElementById('btn-grazing-auto')?.addEventListener('click', () => {
+  if (window.sketchCAD) {
+    window.sketchCAD.setPlaneMode('auto');
+    document.querySelectorAll('[data-plane]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.plane === 'auto')));
+    const banner = document.getElementById('grazing-banner');
+    if (banner) banner.hidden = true;
+  }
+});
+document.getElementById('btn-grazing-look')?.addEventListener('click', () => {
+  if (window.sketchCAD) {
+    window.sketchCAD.lookAtActivePlane();
+    const banner = document.getElementById('grazing-banner');
+    if (banner) banner.hidden = true;
+  }
+});
+
 // Wire global error recovery shield & emergency ?reset=1 escape hatch
+document.getElementById('btn-fatal-keep-reload')?.addEventListener('click', () => {
+  window.location.reload();
+});
 document.getElementById('btn-fatal-reset')?.addEventListener('click', async () => {
   await clearAllPersistence();
   const cleanUrl = window.location.pathname;

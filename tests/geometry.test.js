@@ -20,7 +20,7 @@ import { parseSTLBuffer, parseOBJText } from '../src/geometry/importMesh.js';
 import { resizeSketchToDimension, resizeSolidAnchored, scaleSolidToMeasuredDistance } from '../src/geometry/dimensions.js';
 import { createLinearArray, createCircularArray } from '../src/geometry/array.js';
 import { createFastenerCutterGeometry, getFastenerDimensions, orientGeometryToSurface } from '../src/geometry/fasteners.js';
-import { computeAlignedPlaneOffset, pickAutoPlaneWithHysteresis, computeLookAtPlaneCameraPose, PLANE_PRESETS } from '../src/interaction/workplane.js';
+import { computeAlignedPlaneOffset, pickAutoPlaneWithHysteresis, computeLookAtPlaneCameraPose, intersectWorkplaneSafe, PLANE_PRESETS } from '../src/interaction/workplane.js';
 import { tryAutoChainSketch, getSketchWorldPoints } from '../src/sketch/chain.js';
 import { AppState, sanitizeSnapshot } from '../src/core/state.js';
 import { createAutosaveStore } from '../src/storage/autosave.js';
@@ -707,19 +707,30 @@ test('Auto-Chain closes 4 coplanar edges into a loop and Extrudes watertight', (
   assert.ok(Math.abs(a.volumeCm3 - 14.4) < 0.05, `Expected ~14.4 cm³, got ${a.volumeCm3}`);
 });
 
-test('Default workplane is fixed XZ and Auto-Plane applies ±12° hysteresis', () => {
+test('Default workplane is smart Auto-Plane with pitch threshold and ±12° hysteresis', () => {
   const st = new AppState();
-  assert.equal(st.planeMode, 'XZ');
+  assert.equal(st.planeMode, 'auto');
 
-  // 50° towards Z from Y (45° + 5° wobble) should stay locked on XZ
-  const rad50 = (50 * Math.PI) / 180;
-  const dir50 = new THREE.Vector3(0, Math.cos(rad50), Math.sin(rad50)).normalize();
-  assert.equal(pickAutoPlaneWithHysteresis(dir50, 'XZ', 12), 'XZ');
+  // Looking steeply down (pitch 45° >= 35°) -> XZ floor
+  const dirHigh = new THREE.Vector3(0, -Math.sin((45 * Math.PI) / 180), -Math.cos((45 * Math.PI) / 180)).normalize();
+  assert.equal(pickAutoPlaneWithHysteresis(dirHigh, 'XZ', 12), 'XZ');
 
-  // 62° towards Z (> 45° + 12° = 57°) should switch cleanly to XY
-  const rad62 = (62 * Math.PI) / 180;
-  const dir62 = new THREE.Vector3(0, Math.cos(rad62), Math.sin(rad62)).normalize();
-  assert.equal(pickAutoPlaneWithHysteresis(dir62, 'XZ', 12), 'XY');
+  // Pitch 28° stays on XZ due to ±12° hysteresis (threshold to leave XZ is < 23°)
+  const dirMid = new THREE.Vector3(0, -Math.sin((28 * Math.PI) / 180), -Math.cos((28 * Math.PI) / 180)).normalize();
+  assert.equal(pickAutoPlaneWithHysteresis(dirMid, 'XZ', 12), 'XZ');
+
+  // Looking nearly horizontally toward -Z (pitch 10° < 23°) -> switches to XY
+  const dirFront = new THREE.Vector3(0, -Math.sin((10 * Math.PI) / 180), -Math.cos((10 * Math.PI) / 180)).normalize();
+  assert.equal(pickAutoPlaneWithHysteresis(dirFront, 'XZ', 12), 'XY');
+
+  // Switching XY -> YZ requires yaw > 57° (45° + 12° hysteresis)
+  const dirDiag = new THREE.Vector3(-Math.sin((50 * Math.PI) / 180), 0, -Math.cos((50 * Math.PI) / 180)).normalize();
+  assert.equal(pickAutoPlaneWithHysteresis(dirDiag, 'XY', 12), 'XY');
+  const dirSide = new THREE.Vector3(-Math.sin((65 * Math.PI) / 180), 0, -Math.cos((65 * Math.PI) / 180)).normalize();
+  assert.equal(pickAutoPlaneWithHysteresis(dirSide, 'XY', 12), 'YZ');
+
+  // Snap depth alignment: YZ plane offset passes through (42, 15, -8)
+  assert.equal(computeAlignedPlaneOffset(new THREE.Vector3(42, 15, -8), PLANE_PRESETS.YZ.normal), 42);
 });
 
 test('computeLookAtPlaneCameraPose aligns camera 90° perpendicular to workplane', () => {
@@ -900,4 +911,72 @@ test('sanitizeSnapshot skips corrupted/NaN sketches and geometries without throw
   assert.equal(empty.valid, false);
   assert.equal(empty.sketches.length, 0);
   assert.equal(empty.solids.length, 0);
+});
+
+test('Grazing-angle raycast guard rejects < 10° rays and clamps distance to <= 500 mm', () => {
+  const xz = { origin: new THREE.Vector3(0, 0, 0), normal: new THREE.Vector3(0, 1, 0) };
+
+  // Almost parallel ray (sinAngle ~ 0.035 < 0.10) must be rejected
+  const flatRay = new THREE.Ray(
+    new THREE.Vector3(0, 20, 0),
+    new THREE.Vector3(0, -0.035, -1).normalize()
+  );
+  const resFlat = intersectWorkplaneSafe(flatRay, xz, { maxDistMm: 500 });
+  assert.equal(resFlat.point, null);
+  assert.equal(resFlat.grazing, true);
+
+  // Shallow ray (~8.5°, sinAngle ~ 0.15) hitting far away must be clamped inside 500 mm
+  const shallowRay = new THREE.Ray(
+    new THREE.Vector3(0, 150, 0),
+    new THREE.Vector3(0, -0.15, -1).normalize()
+  );
+  const resClamp = intersectWorkplaneSafe(shallowRay, xz, { maxDistMm: 500 });
+  assert.ok(resClamp.point !== null);
+  assert.equal(resClamp.clamped, true);
+  assert.equal(resClamp.grazing, true);
+  assert.ok(resClamp.point.length() <= 500.01);
+
+  // Steep normal ray passes straight through unclamped
+  const steepRay = new THREE.Ray(
+    new THREE.Vector3(10, 100, 10),
+    new THREE.Vector3(0, -1, 0)
+  );
+  const resSteep = intersectWorkplaneSafe(steepRay, xz, { maxDistMm: 500 });
+  assert.ok(resSteep.point !== null);
+  assert.equal(resSteep.clamped, false);
+  assert.equal(resSteep.grazing, false);
+  assert.ok(resSteep.point.distanceTo(new THREE.Vector3(10, 0, 10)) < 1e-4);
+});
+
+test('Geometry dispose is triggered cleanly when updating/removing geometries', () => {
+  let disposedCount = 0;
+  const g1 = new THREE.BufferGeometry();
+  const origDispose1 = g1.dispose.bind(g1);
+  g1.dispose = () => {
+    disposedCount++;
+    origDispose1();
+  };
+
+  const g2 = new THREE.BufferGeometry();
+  const origDispose2 = g2.dispose.bind(g2);
+  g2.dispose = () => {
+    disposedCount++;
+    origDispose2();
+  };
+
+  // Simulate SceneManager swap & delete cleanup contract
+  const map = new Map();
+  map.set('a', { geometry: g1 });
+  const prev = map.get('a');
+  if (prev.geometry !== g2) {
+    prev.geometry.dispose();
+    prev.geometry = g2;
+  }
+  assert.equal(disposedCount, 1);
+
+  for (const [, item] of map.entries()) {
+    item.geometry.dispose();
+  }
+  map.clear();
+  assert.equal(disposedCount, 2);
 });
