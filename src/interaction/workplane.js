@@ -27,6 +27,16 @@ export function computeAlignedPlaneOffset(worldPoint, planeNormal) {
   return p.dot(n.clone().normalize());
 }
 
+/**
+ * Projects any 3D world point perpendicularly onto `planeDef` without shifting the plane's depth offset.
+ */
+export function projectWorldPointOntoPlane(worldPoint, planeDef) {
+  const p = worldPoint instanceof THREE.Vector3 ? worldPoint : new THREE.Vector3(worldPoint.x, worldPoint.y, worldPoint.z);
+  const n = planeDef.normal.clone().normalize();
+  const dist = new THREE.Vector3().subVectors(p, planeDef.origin).dot(n);
+  return p.clone().addScaledVector(n, -dist);
+}
+
 export const PLANE_DISPLAY_NAMES = {
   XZ: 'Floor XZ',
   XY: 'Front XY',

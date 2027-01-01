@@ -113,9 +113,66 @@ function rdpSimple(pts, eps) {
   return [a, b];
 }
 
+function computeAngularSpanDeg(pts, cx, cy) {
+  const angles = pts.map((p) => Math.atan2(p.y - cy, p.x - cx)).sort((a, b) => a - b);
+  if (angles.length < 4) return 0;
+  let maxGap = 0;
+  for (let i = 0; i < angles.length; i++) {
+    const next = i + 1 < angles.length ? angles[i + 1] : angles[0] + Math.PI * 2;
+    const gap = next - angles[i];
+    if (gap > maxGap) maxGap = gap;
+  }
+  return ((Math.PI * 2 - maxGap) * 180) / Math.PI;
+}
+
+function fitForgivingCircle(pts) {
+  if (!pts || pts.length < 8) return null;
+  const bb = boundingBox2D(pts);
+  const aspect = Math.max(bb.width, bb.height) / Math.max(1e-3, Math.min(bb.width, bb.height));
+  if (aspect > 1.45) return null;
+
+  let cx = 0;
+  let cy = 0;
+  for (const p of pts) {
+    cx += p.x;
+    cy += p.y;
+  }
+  cx /= pts.length;
+  cy /= pts.length;
+
+  const spanDeg = computeAngularSpanDeg(pts, cx, cy);
+  if (spanDeg < 265) return null;
+
+  let sumR = 0;
+  const rs = new Array(pts.length);
+  for (let i = 0; i < pts.length; i++) {
+    const r = Math.hypot(pts[i].x - cx, pts[i].y - cy);
+    rs[i] = r;
+    sumR += r;
+  }
+  const radius = sumR / pts.length;
+  if (radius < 2) return null;
+
+  let sumSq = 0;
+  for (let i = 0; i < rs.length; i++) {
+    const e = rs[i] - radius;
+    sumSq += e * e;
+  }
+  const rmseRatio = Math.sqrt(sumSq / rs.length) / radius;
+  if (rmseRatio > 0.22) return null;
+
+  return {
+    cx: Math.round(cx * 100) / 100,
+    cy: Math.round(cy * 100) / 100,
+    radius: Math.round(radius * 100) / 100,
+    rmseRatio,
+  };
+}
+
 /**
  * Hold-to-Snap (QuickShape) detector:
- * Snaps a held freehand stroke into a crisp Line, Circle, Rectangle (90° corners), or clean Polygon.
+ * Snaps a held freehand stroke into a crisp Line, Circle (forgiving of 35% gap/tremor),
+ * Rectangle (90° corners), or clean Polygon.
  */
 export function detectQuickShape(rawPoints2D) {
   if (!rawPoints2D || rawPoints2D.length < 2) {
@@ -126,7 +183,11 @@ export function detectQuickShape(rawPoints2D) {
   if (bb.diag < 4) return { snapped: false };
 
   const startEndDist = dist2(rawPoints2D[0], rawPoints2D[rawPoints2D.length - 1]);
-  const isClosed = rawPoints2D.length >= 6 && startEndDist <= Math.max(14, bb.diag * 0.32);
+  const spanCheck = rawPoints2D.length >= 8 ? computeAngularSpanDeg(rawPoints2D, bb.cx, bb.cy) : 0;
+  const isClosed = rawPoints2D.length >= 6 && (
+    startEndDist <= Math.max(14, bb.diag * 0.35) ||
+    (spanCheck >= 270 && startEndDist <= bb.diag * 0.48)
+  );
 
   let workPts = rawPoints2D;
   if (isClosed) {
@@ -165,6 +226,27 @@ export function detectQuickShape(rawPoints2D) {
   }
 
   if (cleaned.type === 'rectangle') {
+    // Guard against wobbly circles (whose OBB fill ratio is ~pi/4 = 0.785) being misclassified as rectangles
+    const forgivingCirc = fitForgivingCircle(workPts);
+    if (forgivingCirc) {
+      const rectArea = Math.max(1, (cleaned.params.width || 1) * (cleaned.params.height || 1));
+      const approxCircleArea = Math.PI * forgivingCirc.radius * forgivingCirc.radius;
+      const fillRatio = approxCircleArea / rectArea;
+      // A true rectangle has high corner sharpness & lower circle-fit quality; a wobbly circle has low rmseRatio
+      if (forgivingCirc.rmseRatio < 0.105 || (forgivingCirc.rmseRatio < 0.16 && fillRatio > 0.72 && cleaned.confidence < 0.82)) {
+        const params = { cx: forgivingCirc.cx, cy: forgivingCirc.cy, radius: forgivingCirc.radius };
+        const pts = ensureCCW(generatePointsFromParams('circle', params, 48));
+        return {
+          snapped: true,
+          kind: 'circle',
+          closed: true,
+          label: `Snapped: Circle (Ø ${(params.radius * 2).toFixed(1)} mm)`,
+          points: pts,
+          params,
+        };
+      }
+    }
+
     // Align rectangle to axis if within ±8°
     const params = { ...cleaned.params };
     if (Math.abs(params.angleDeg) <= 8) params.angleDeg = 0;
@@ -183,6 +265,23 @@ export function detectQuickShape(rawPoints2D) {
       points: pts,
       params,
     };
+  }
+
+  // Forgiving freehand circle check (e.g., hand-drawn glasses lens loop with up to 35% gap or wobble)
+  if (isClosed) {
+    const forgivingCirc = fitForgivingCircle(workPts);
+    if (forgivingCirc) {
+      const params = { cx: forgivingCirc.cx, cy: forgivingCirc.cy, radius: forgivingCirc.radius };
+      const pts = ensureCCW(generatePointsFromParams('circle', params, 48));
+      return {
+        snapped: true,
+        kind: 'circle',
+        closed: true,
+        label: `Snapped: Circle (Ø ${(params.radius * 2).toFixed(1)} mm)`,
+        points: pts,
+        params,
+      };
+    }
   }
 
   // Fallback for multi-corner closed polygon (triangle, L-shape, etc.)

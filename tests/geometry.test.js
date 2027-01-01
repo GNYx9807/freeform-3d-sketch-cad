@@ -20,7 +20,7 @@ import { parseSTLBuffer, parseOBJText } from '../src/geometry/importMesh.js';
 import { resizeSketchToDimension, resizeSolidAnchored, scaleSolidToMeasuredDistance } from '../src/geometry/dimensions.js';
 import { createLinearArray, createCircularArray } from '../src/geometry/array.js';
 import { createFastenerCutterGeometry, getFastenerDimensions, orientGeometryToSurface } from '../src/geometry/fasteners.js';
-import { computeAlignedPlaneOffset, pickAutoPlaneWithHysteresis, computeLookAtPlaneCameraPose, intersectWorkplaneSafe, PLANE_PRESETS } from '../src/interaction/workplane.js';
+import { computeAlignedPlaneOffset, projectWorldPointOntoPlane, pickAutoPlaneWithHysteresis, computeLookAtPlaneCameraPose, intersectWorkplaneSafe, PLANE_PRESETS } from '../src/interaction/workplane.js';
 import { tryAutoChainSketch, getSketchWorldPoints } from '../src/sketch/chain.js';
 import { AppState, sanitizeSnapshot } from '../src/core/state.js';
 import { createAutosaveStore } from '../src/storage/autosave.js';
@@ -1623,4 +1623,94 @@ test('Long-Press vs Hold-to-Snap separation rule prevents conflict', () => {
   assert.equal(shouldTriggerLongPress({ movedPx: 2, pathPx: 3 }), true);
   assert.equal(shouldTriggerLongPress({ movedPx: 8, pathPx: 8 }), false);
   assert.equal(shouldTriggerLongPress({ movedPx: 2, pathPx: 45 }), false);
+});
+
+test('Forgiving freehand circle with 20% open gap snaps to circle and produces watertight hollow ring', () => {
+  // Hand-drawn circle covering ~290° (leaving ~20% gap) with slight wobble
+  const wobblyArc = [];
+  for (let i = 0; i <= 22; i++) {
+    const a = (i / 22) * ((295 * Math.PI) / 180);
+    const r = 18 + Math.sin(i * 1.7) * 1.4;
+    wobblyArc.push({ x: Math.cos(a) * r, y: Math.sin(a) * r * 1.08 });
+  }
+  const q = detectQuickShape(wobblyArc);
+  assert.equal(q.snapped, true, 'Forgiving circle should snap');
+  assert.equal(q.kind, 'circle');
+  assert.equal(q.closed, true);
+
+  const xyPlane = {
+    origin: new THREE.Vector3(0, 0, 0),
+    uAxis: PLANE_PRESETS.XY.uAxis.clone(),
+    vAxis: PLANE_PRESETS.XY.vAxis.clone(),
+    normal: PLANE_PRESETS.XY.normal.clone(),
+  };
+  const pts3 = q.points.map((p) => new THREE.Vector3(p.x, p.y, 0));
+  const ringGeo = createRibbonGeometry(pts3, {
+    width: 4,
+    thickness: 4,
+    profile: 'rectangular',
+    closed: true,
+    planeNormal: xyPlane.normal,
+  });
+  const a = analyzeManifold(ringGeo);
+  assert.equal(a.openEdges, 0, 'Hollow ring must be watertight');
+  assert.equal(a.nonManifoldEdges, 0);
+  assert.ok(a.volumeCm3 > 1);
+  ringGeo.dispose();
+});
+
+test('Same-Plane Depth Lock projects snapped solid front face (+2 mm) back onto XY z=0 plane', () => {
+  const xyPlane = {
+    origin: new THREE.Vector3(0, 0, 0),
+    uAxis: PLANE_PRESETS.XY.uAxis.clone(),
+    vAxis: PLANE_PRESETS.XY.vAxis.clone(),
+    normal: PLANE_PRESETS.XY.normal.clone(),
+  };
+  const frontFaceSnap = new THREE.Vector3(18, 5, 2.0); // front face of a 4 mm ribbon centered at z=0
+  const projected = projectWorldPointOntoPlane(frontFaceSnap, xyPlane);
+  assert.ok(Math.abs(projected.x - 18) < 1e-5);
+  assert.ok(Math.abs(projected.y - 5) < 1e-5);
+  assert.ok(Math.abs(projected.z - 0) < 1e-5, 'Projected bridge start must stay exactly on z=0');
+});
+
+test('Centered Ribbon geometry sits symmetrically (-depth/2 .. +depth/2) around its workplane', () => {
+  const pts3 = [
+    new THREE.Vector3(-20, 0, 0),
+    new THREE.Vector3(0, 5, 0),
+    new THREE.Vector3(20, 0, 0),
+  ];
+  const geo = createRibbonGeometry(pts3, {
+    width: 4,
+    thickness: 6,
+    profile: 'rectangular',
+    closed: false,
+    planeNormal: PLANE_PRESETS.XY.normal,
+  });
+  geo.computeBoundingBox();
+  assert.ok(Math.abs(geo.boundingBox.min.z - (-3)) < 0.05, `Expected min.z ≈ -3, got ${geo.boundingBox.min.z}`);
+  assert.ok(Math.abs(geo.boundingBox.max.z - 3) < 0.05, `Expected max.z ≈ +3, got ${geo.boundingBox.max.z}`);
+  assert.equal(analyzeManifold(geo).openEdges, 0);
+  geo.dispose();
+});
+
+test('Ribbon mode with Circle and Rect produces watertight hollow rings and rectangular frames', () => {
+  const circle = buildCirclePoints2D({ x: 0, y: 0 }, { x: 15, y: 0 }, 48);
+  const circPts3 = circle.points.map((p) => new THREE.Vector3(p.x, p.y, 0));
+  const ring = createRibbonGeometry(circPts3, { width: 4, thickness: 4, profile: 'rectangular', closed: true, planeNormal: PLANE_PRESETS.XY.normal });
+  const aRing = analyzeManifold(ring);
+  assert.equal(aRing.openEdges, 0);
+  assert.equal(aRing.nonManifoldEdges, 0);
+  // Solid disk volume would be pi*15^2*4 = 2827 mm^3 = 2.83 cm^3; hollow 4mm ring is ~1.5 cm^3
+  assert.ok(aRing.volumeCm3 > 0.8 && aRing.volumeCm3 < 2.2, `Expected hollow ring volume, got ${aRing.volumeCm3}`);
+  ring.dispose();
+
+  const rect = buildRectPoints2D({ x: -20, y: -15 }, { x: 20, y: 15 });
+  const rectPts3 = rect.points.map((p) => new THREE.Vector3(p.x, p.y, 0));
+  const frame = createRibbonGeometry(rectPts3, { width: 4, thickness: 4, profile: 'rectangular', closed: true, planeNormal: PLANE_PRESETS.XY.normal });
+  const aFrame = analyzeManifold(frame);
+  assert.equal(aFrame.openEdges, 0);
+  assert.equal(aFrame.nonManifoldEdges, 0);
+  // Solid box volume would be 40*30*4 = 4.8 cm^3; hollow 4mm frame is ~2.24 cm^3
+  assert.ok(aFrame.volumeCm3 > 1.2 && aFrame.volumeCm3 < 3.5, `Expected hollow frame volume, got ${aFrame.volumeCm3}`);
+  frame.dispose();
 });

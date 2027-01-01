@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { intersectWorkplaneSafe } from './workplane.js';
+import { intersectWorkplaneSafe, projectWorldPointOntoPlane } from './workplane.js';
 import { buildRectPoints2D, buildCirclePoints2D, snapPoint2DToGrid } from '../sketch/shapes2d.js';
 import { OneEuroFilter2D } from '../sketch/stabilizer.js';
 import { detectQuickShape, adjustQuickShapeLive, snapAngle2D, shouldTriggerLongPress } from '../sketch/quickShape.js';
@@ -44,11 +44,14 @@ export class InputRouter {
     this.stabilizer = new OneEuroFilter2D({ minCutoff: 1.6, beta: 0.015, dCutoff: 1.0 });
     this.quickShape = null;
     this.holdTimer = null;
+    this.holdAnchorClient = null;
     this.longPressTimer = null;
     this.pointerStartClient = null;
     this.lastClientPos = null;
     this.strokePathPx = 0;
     this.longPressTriggered = false;
+    this.startSnappedToSolid = false;
+    this.endSnappedToSolid = false;
 
     this.handlePointerDown = this.onPointerDown.bind(this);
     this.handlePointerMove = this.onPointerMove.bind(this);
@@ -236,43 +239,66 @@ export class InputRouter {
       this.endSnapPoint = null;
       this.strokeHostSolidId = null;
       this.shapeAnchor2D = null;
+      this.holdAnchorClient = null;
+      this.startSnappedToSolid = false;
+      this.endSnappedToSolid = false;
 
       // Magnetic Surface + Edge/Curve/Endpoint anchor
       const anchor = state.snapEnabled
         ? this.cb.findMagneticAnchor?.(event.clientX, event.clientY, event.pointerType, this.raycaster)
         : null;
 
+      // Same-Plane Depth Lock: when user locked a flat ViewCube / manual plane (mode !== 'auto') or Sketch on Face,
+      // keep the workplane's depth fixed and project snapped points perpendicularly onto that exact plane!
+      const isPlaneDepthLocked = this.workplane.mode !== 'auto' || Boolean(this.workplane.surfaceLock);
+
       let startWorldPt = null;
       if (anchor) {
-        if (anchor.kind === 'surface' && anchor.faceNormal) {
+        this.strokeHostSolidId = anchor.solidId || null;
+        this.startSnappedToSolid = Boolean(anchor.solidId);
+
+        if (isPlaneDepthLocked) {
+          this.strokePlane = this.workplane.getActivePlane(true);
+          this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
+          startWorldPt = projectWorldPointOntoPlane(anchor.point, this.strokePlane);
+          this.startSnapPoint = startWorldPt.clone();
+        } else if (anchor.kind === 'surface' && anchor.faceNormal) {
           this.strokePlane = this.workplane.lockToSurface(anchor.point, anchor.faceNormal);
-          this.strokeHostSolidId = anchor.solidId || null;
           this.cb.onSurfaceLockChange?.(true);
+          this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
+          startWorldPt = anchor.point.clone();
+          this.startSnapPoint = startWorldPt.clone();
         } else {
           this.strokePlane = this.workplane.alignDepthToPoint(anchor.point);
-          this.strokeHostSolidId = anchor.solidId || null;
           this.cb.onWorkplaneDepthAligned?.(this.workplane.depthOffset);
           this.cb.onSurfaceLockChange?.(false);
+          this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
+          startWorldPt = anchor.point.clone();
+          this.startSnapPoint = startWorldPt.clone();
         }
-        this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
-        this.startSnapPoint = anchor.point.clone();
-        startWorldPt = anchor.point.clone();
       } else {
         const solidMeshes = this.cb.getSolidMeshes();
         const hits = solidMeshes.length > 0 ? this.raycaster.intersectObjects(solidMeshes, false) : [];
         if (hits.length > 0 && hits[0].face) {
           const hit = hits[0];
-          const worldNormal = hit.face.normal
-            .clone()
-            .transformDirection(hit.object.matrixWorld)
-            .normalize();
-          this.strokePlane = this.workplane.lockToSurface(hit.point, worldNormal);
           this.strokeHostSolidId = hit.object.userData?.id || null;
-          this.cb.onSurfaceLockChange?.(true);
+          this.startSnappedToSolid = Boolean(this.strokeHostSolidId);
+          if (isPlaneDepthLocked) {
+            this.strokePlane = this.workplane.getActivePlane(true);
+          } else {
+            const worldNormal = hit.face.normal
+              .clone()
+              .transformDirection(hit.object.matrixWorld)
+              .normalize();
+            this.strokePlane = this.workplane.lockToSurface(hit.point, worldNormal);
+            this.cb.onSurfaceLockChange?.(true);
+          }
         } else {
-          this.workplane.clearSurfaceLock();
-          this.cb.onSurfaceLockChange?.(false);
-          this.strokePlane = this.workplane.getActivePlane();
+          if (!isPlaneDepthLocked) {
+            this.workplane.clearSurfaceLock();
+            this.cb.onSurfaceLockChange?.(false);
+          }
+          this.strokePlane = this.workplane.getActivePlane(true);
         }
         this.strokeThreePlane = this.workplane.getThreePlane(this.strokePlane);
         const safeHit = intersectWorkplaneSafe(this.raycaster.ray, this.strokePlane, { maxDistMm: 500 });
@@ -433,16 +459,18 @@ export class InputRouter {
     if (event.pointerId !== this.activePointerId) return;
 
     const snapHit = snapAllowed
-      ? this.cb.findSnapPoint?.(event.clientX, event.clientY, event.pointerType)
+      ? this.cb.findMagneticAnchor?.(event.clientX, event.clientY, event.pointerType, this.raycaster)
       : null;
 
     let hitPt = new THREE.Vector3();
     if (snapHit) {
-      hitPt.copy(snapHit.point);
-      this.endSnapPoint = snapHit.point.clone();
+      hitPt.copy(projectWorldPointOntoPlane(snapHit.point, this.strokePlane));
+      this.endSnapPoint = hitPt.clone();
+      this.endSnappedToSolid = Boolean(snapHit.solidId);
       this.cb.onGrazingAngleChange?.(false);
     } else {
       this.endSnapPoint = null;
+      this.endSnappedToSolid = false;
       this.raycaster.setFromCamera(this.ndc, this.camera);
       const safeHit = intersectWorkplaneSafe(this.raycaster.ray, this.strokePlane, { maxDistMm: 500 });
       this.cb.onGrazingAngleChange?.(safeHit.grazing);
@@ -482,22 +510,30 @@ export class InputRouter {
       this.cb.onStrokeUpdate?.(this.rawPoints2D, this.strokePlane, event.clientX, event.clientY);
     }
 
-    // Arm Hold-to-Snap (~400 ms stationary < 4 px after meaningful stroke >= 12 px)
+    // Arm Forgiving Hold-to-Snap (~380 ms): only reset timer when pointer moves > 10 px (pen/touch) or > 6 px (mouse)
+    // from holdAnchorClient so natural tablet stylus micro-tremor never cancels Hold-to-Snap!
     if (this.strokeMode === 'sketch' && this.strokePathPx >= 12) {
-      clearTimeout(this.holdTimer);
-      const holdX = event.clientX;
-      const holdY = event.clientY;
-      this.holdTimer = setTimeout(() => {
-        if (!this.drawing || this.quickShape || this.strokeMode !== 'sketch') return;
-        if (this.lastClientPos && Math.hypot(this.lastClientPos.x - holdX, this.lastClientPos.y - holdY) > 4) return;
-        const snapped = detectQuickShape(this.rawPoints2D);
-        if (snapped.snapped) {
-          this.quickShape = snapped;
-          const dispPts = snapped.closed ? [...snapped.points, snapped.points[0]] : snapped.points;
-          this.cb.onStrokeUpdate?.(dispPts, this.strokePlane, holdX, holdY, snapped.label, true);
-          this.cb.onQuickShapeSnap?.(snapped);
-        }
-      }, 400);
+      const holdRadiusPx = event.pointerType === 'pen' || event.pointerType === 'touch' ? 10 : 6;
+      const movedFromHoldAnchor = !this.holdAnchorClient ||
+        Math.hypot(event.clientX - this.holdAnchorClient.x, event.clientY - this.holdAnchorClient.y) > holdRadiusPx;
+
+      if (movedFromHoldAnchor) {
+        this.holdAnchorClient = { x: event.clientX, y: event.clientY };
+        clearTimeout(this.holdTimer);
+        const holdX = event.clientX;
+        const holdY = event.clientY;
+        this.holdTimer = setTimeout(() => {
+          if (!this.drawing || this.quickShape || this.strokeMode !== 'sketch') return;
+          if (this.lastClientPos && Math.hypot(this.lastClientPos.x - holdX, this.lastClientPos.y - holdY) > holdRadiusPx) return;
+          const snapped = detectQuickShape(this.rawPoints2D);
+          if (snapped.snapped) {
+            this.quickShape = snapped;
+            const dispPts = snapped.closed ? [...snapped.points, snapped.points[0]] : snapped.points;
+            this.cb.onStrokeUpdate?.(dispPts, this.strokePlane, holdX, holdY, snapped.label, true);
+            this.cb.onQuickShapeSnap?.(snapped);
+          }
+        }, 380);
+      }
     }
   }
 
@@ -526,6 +562,8 @@ export class InputRouter {
         startSnapPoint: this.startSnapPoint,
         endSnapPoint: this.endSnapPoint,
         hostSolidId: this.strokeHostSolidId,
+        startSnappedToSolid: this.startSnappedToSolid,
+        endSnappedToSolid: this.endSnappedToSolid,
       };
       this.drawing = false;
       this.drawingPointerType = null;

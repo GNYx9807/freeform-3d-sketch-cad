@@ -607,6 +607,19 @@ class SketchCADApp {
       const thickness = this.state.defaultRibbonThickness || 4;
       const profile = this.state.defaultRibbonProfile || 'rectangular';
       const pts3 = pts2D.map((p) => plane2DTo3D(p, plane));
+      // When an open ribbon starts or ends snapped to an existing solid/ribbon,
+      // seat the endpoint 1.0 mm into the target body for a gap-free printable bond.
+      if (!closed && pts3.length >= 2) {
+        if (snapInfo?.startSnappedToSolid) {
+          const dir0 = new THREE.Vector3().subVectors(pts3[0], pts3[1]);
+          if (dir0.lengthSq() > 1e-4) pts3[0].addScaledVector(dir0.normalize(), 1.0);
+        }
+        if (snapInfo?.endSnappedToSolid) {
+          const last = pts3.length - 1;
+          const dir1 = new THREE.Vector3().subVectors(pts3[last], pts3[last - 1]);
+          if (dir1.lengthSq() > 1e-4) pts3[last].addScaledVector(dir1.normalize(), 1.0);
+        }
+      }
       const geo = createRibbonGeometry(pts3, {
         width,
         thickness,
