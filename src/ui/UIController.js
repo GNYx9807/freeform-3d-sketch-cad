@@ -1023,34 +1023,69 @@ export class UIController {
         })
       );
     } else if (solid.meta?.sourceType === 'ribbon') {
-      let curW = solid.meta.width ?? 4;
-      let curT = solid.meta.thickness ?? 4;
-      let curP = solid.meta.profile || 'rectangular';
-      this.inspectorContent.appendChild(
-        this.makeNumberRow('Width (mm)', Number(curW.toFixed(1)), 0.6, 120, 0.5, (v) => {
-          curW = v;
-          this.app.updateRibbonDimensions(solid, curW, curT, curP);
-        })
-      );
-      this.inspectorContent.appendChild(
-        this.makeNumberRow('Thickness (mm)', Number(curT.toFixed(1)), 0.6, 120, 0.5, (v) => {
-          curT = v;
-          this.app.updateRibbonDimensions(solid, curW, curT, curP);
-        })
-      );
+      const rp = solid.meta.ribbonParams || {};
+      let curW = rp.width ?? solid.meta.width ?? 4;
+      let curT = rp.thickness ?? solid.meta.thickness ?? 4;
+      let curP = rp.profile || solid.meta.profile || 'pill';
+      if (curP === 'rectangular') curP = 'flat';
+      if (curP === 'circular') curP = 'round';
+      let startScale = rp.startScale ?? 1.0;
+      let midScale = rp.midScale ?? 1.0;
+      let endScale = rp.endScale ?? 1.0;
+
+      const commitRibbon = () => {
+        this.app.updateRibbonDimensions(solid, curW, curT, curP, { startScale, midScale, endScale });
+      };
+
       const profRow = document.createElement('div');
       profRow.className = 'field-row';
       const profLbl = document.createElement('label');
       profLbl.textContent = 'Profile';
       const profSel = document.createElement('select');
-      profSel.innerHTML = `<option value="rectangular">Rectangular</option><option value="circular">Circular</option>`;
+      profSel.id = 'ribbon-profile-select';
+      profSel.innerHTML =
+        `<option value="pill">Pill (Ergonomic)</option>` +
+        `<option value="beveled">Beveled</option>` +
+        `<option value="round">Round</option>` +
+        `<option value="flat">Flat</option>`;
       profSel.value = curP;
       profSel.addEventListener('change', (e) => {
         curP = e.target.value;
-        this.app.updateRibbonDimensions(solid, curW, curT, curP);
+        commitRibbon();
       });
       profRow.append(profLbl, profSel);
       this.inspectorContent.appendChild(profRow);
+
+      this.inspectorContent.appendChild(
+        this.makeNumberRow('Width (mm)', Number(curW.toFixed(1)), 0.6, 120, 0.5, (v) => {
+          curW = v;
+          commitRibbon();
+        })
+      );
+      this.inspectorContent.appendChild(
+        this.makeNumberRow('Thickness (mm)', Number(curT.toFixed(1)), 0.6, 120, 0.5, (v) => {
+          curT = v;
+          commitRibbon();
+        })
+      );
+      this.inspectorContent.appendChild(
+        this.makeNumberRow('Start Taper', Number(startScale.toFixed(2)), 0.3, 2.0, 0.05, (v) => {
+          startScale = v;
+          commitRibbon();
+        })
+      );
+      this.inspectorContent.appendChild(
+        this.makeNumberRow('Mid Taper', Number(midScale.toFixed(2)), 0.3, 2.0, 0.05, (v) => {
+          midScale = v;
+          commitRibbon();
+        })
+      );
+      this.inspectorContent.appendChild(
+        this.makeNumberRow('End Taper', Number(endScale.toFixed(2)), 0.3, 2.0, 0.05, (v) => {
+          endScale = v;
+          commitRibbon();
+        })
+      );
     }
 
     // Editable anchored W x H x D mm dimensions with Aspect Lock
@@ -1182,6 +1217,59 @@ export class UIController {
     boltBtn.addEventListener('click', () => this.toggleFastenerPanel(true));
     solidActions2.append(faceSkBtn, flatBtn, boltBtn);
     this.inspectorContent.appendChild(solidActions2);
+
+    // Curve / Bend Modifier (Cylindrical Wrap for eyewear frames & ergonomic parts)
+    const bendHr = document.createElement('hr');
+    bendHr.className = 'inspector-divider';
+    this.inspectorContent.appendChild(bendHr);
+
+    let bendAxis = solid.meta?.bendAxis || 'y';
+    let bendAngle = 15;
+
+    const bendAxisRow = document.createElement('div');
+    bendAxisRow.className = 'field-row';
+    const bendAxisLbl = document.createElement('label');
+    bendAxisLbl.textContent = 'Curve / Bend';
+    const bendAxisSel = document.createElement('select');
+    bendAxisSel.id = 'bend-axis-select';
+    bendAxisSel.innerHTML = `<option value="y">Y Axis (Wrap)</option><option value="x">X Axis (Arch)</option>`;
+    bendAxisSel.value = bendAxis;
+    bendAxisSel.addEventListener('change', (e) => {
+      bendAxis = e.target.value;
+    });
+    bendAxisRow.append(bendAxisLbl, bendAxisSel);
+    this.inspectorContent.appendChild(bendAxisRow);
+
+    const bendAngleRow = this.makeNumberRow('Angle (°)', bendAngle, -45, 45, 1, (v) => {
+      bendAngle = v;
+    }, false);
+    const bendAngleInput = bendAngleRow.querySelector('input');
+    if (bendAngleInput) bendAngleInput.id = 'bend-angle-input';
+    this.inspectorContent.appendChild(bendAngleRow);
+
+    const bendChipsRow = document.createElement('div');
+    bendChipsRow.className = 'action-stack';
+    for (const presetDeg of [0, 10, 18]) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'xs-btn';
+      chip.textContent = `${presetDeg}°`;
+      chip.addEventListener('click', () => {
+        bendAngle = presetDeg;
+        if (bendAngleInput) bendAngleInput.value = String(presetDeg);
+      });
+      bendChipsRow.appendChild(chip);
+    }
+    const applyBendBtn = document.createElement('button');
+    applyBendBtn.type = 'button';
+    applyBendBtn.id = 'btn-apply-bend';
+    applyBendBtn.className = 'primary-action';
+    applyBendBtn.textContent = 'Apply Bend';
+    applyBendBtn.addEventListener('click', () => {
+      this.app.bendSolid(solid, { axis: bendAxis, angleDeg: bendAngle });
+    });
+    bendChipsRow.appendChild(applyBendBtn);
+    this.inspectorContent.appendChild(bendChipsRow);
 
     // Pattern / Array controls tucked inside collapsible Advanced section
     const arrDetails = document.createElement('details');

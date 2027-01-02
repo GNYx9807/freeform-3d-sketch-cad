@@ -7,7 +7,8 @@ import { analyzeManifold, mergeAndWeld, resolveTJunctions, stitchBoundaryMicroGa
 import { createExtrudeGeometry } from '../src/geometry/extrude.js';
 import { createLoftGeometry } from '../src/geometry/loft.js';
 import { createRibbonGeometry } from '../src/geometry/tube.js';
-import { performBoolean } from '../src/geometry/boolean.js';
+import { performBoolean, unionMultipleGeometries } from '../src/geometry/boolean.js';
+import { bendGeometry } from '../src/geometry/bend.js';
 import { createShellGeometry } from '../src/geometry/shell.js';
 import { sliceSolidWithCurve } from '../src/modeling/sliceTool.js';
 import { createMirroredGeometry, mirrorTransformAcrossX, syncMirrorGeometryAcrossX } from '../src/geometry/mirror.js';
@@ -661,4 +662,231 @@ test('[GPU-04] Blocked domain diagnostics surface Recent Apps guidance for Chrom
       return true;
     }
   );
+});
+
+test('[V270-01] Coplanar Identical-Thickness Union fuses ring + bridge + auto-embedded temple watertight', () => {
+  // Ring centered at (-24, 0, 0) in XY plane with exact thickness 6 mm (z in [-3, +3])
+  const ringPts = generatePointsFromParams('circle', { cx: -24, cy: 0, radius: 18 }, 28).map(
+    (p) => new THREE.Vector3(p.x, p.y, 0)
+  );
+  const ring = createRibbonGeometry(ringPts, {
+    width: 4,
+    thickness: 6,
+    profile: 'flat',
+    closed: true,
+    planeNormal: new THREE.Vector3(0, 0, 1),
+  });
+
+  // Coplanar bridge with IDENTICAL z in [-3, +3] overlapping ring's inner rim
+  const bridgePts = [new THREE.Vector3(-8, 2, 0), new THREE.Vector3(8, 2, 0)];
+  const bridge = createRibbonGeometry(bridgePts, {
+    width: 4,
+    thickness: 6,
+    profile: 'flat',
+    closed: false,
+    planeNormal: new THREE.Vector3(0, 0, 1),
+    embedStart: 1.5,
+    embedEnd: 1.5,
+  });
+
+  // Temple snapping to outer rim of ring at (-42, 2, 0) with 1.5 mm auto-embed
+  const templePts = [
+    new THREE.Vector3(-42, 2, 0),
+    new THREE.Vector3(-42, 2, -65),
+    new THREE.Vector3(-42, -8, -85),
+  ];
+  const temple = createRibbonGeometry(templePts, {
+    width: 4,
+    thickness: 6,
+    profile: 'pill',
+    closed: false,
+    planeNormal: new THREE.Vector3(1, 0, 0),
+    embedStart: 1.5,
+  });
+
+  const step1 = performBoolean(ring, null, bridge, null, 'union');
+  const check1 = analyzeManifold(step1);
+  assert.equal(check1.isWatertight, true, 'Coplanar ring + bridge union must be watertight');
+  assert.equal(check1.openEdges, 0);
+
+  const { geometry: fullFrame, hadDisjointShells } = unionMultipleGeometries([ring, bridge, temple]);
+  const checkAll = analyzeManifold(fullFrame);
+  assert.equal(hadDisjointShells, false);
+  assert.equal(checkAll.isWatertight, true, 'Full ring + bridge + temple union must be watertight');
+  assert.equal(checkAll.openEdges, 0);
+
+  ring.dispose();
+  bridge.dispose();
+  temple.dispose();
+  step1.dispose();
+  fullFrame.dispose();
+});
+
+test('[V270-02] Sculpted Tapered Ribbon (pill & beveled) produces watertight proportional start/mid/end cross-sections', () => {
+  const templePath = [
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(0, 0, -45),
+    new THREE.Vector3(0, -4, -75),
+    new THREE.Vector3(0, -14, -95),
+  ];
+
+  for (const profile of ['pill', 'beveled']) {
+    const geo = createRibbonGeometry(templePath, {
+      width: 5,
+      thickness: 3.5,
+      profile,
+      closed: false,
+      planeNormal: new THREE.Vector3(1, 0, 0),
+      startScale: 1.3,
+      midScale: 0.75,
+      endScale: 1.1,
+    });
+    const check = analyzeManifold(geo);
+    assert.equal(check.isWatertight, true, `Tapered ${profile} ribbon must be watertight`);
+    assert.equal(check.openEdges, 0);
+
+    // Measure X thickness near start (z in [-5, 5]) vs mid (z in [-52, -42]) vs end (z in [-98, -88])
+    const pos = geo.getAttribute('position');
+    const measureXSpan = (zMin, zMax) => {
+      let minX = Infinity, maxX = -Infinity;
+      for (let i = 0; i < pos.count; i++) {
+        const z = pos.getZ(i);
+        if (z >= zMin && z <= zMax) {
+          const x = pos.getX(i);
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+        }
+      }
+      return maxX - minX;
+    };
+    const startSpan = measureXSpan(-6, 4);
+    const midSpan = measureXSpan(-52, -40);
+    const endSpan = measureXSpan(-98, -86);
+    assert.ok(startSpan > midSpan * 1.25, `${profile}: startSpan (${startSpan.toFixed(2)}) must exceed midSpan (${midSpan.toFixed(2)})`);
+    assert.ok(endSpan > midSpan * 1.1, `${profile}: endSpan (${endSpan.toFixed(2)}) must exceed midSpan (${midSpan.toFixed(2)})`);
+    geo.dispose();
+  }
+});
+
+test('[V270-03] Cylindrical Frame Bend curves flat 110x40x5 mm frame by 18 deg and remains watertight', () => {
+  const rect = ensureCCW(generatePointsFromParams('rectangle', { cx: 0, cy: 0, width: 110, height: 40, angleDeg: 0 }));
+  const flatFrame = createExtrudeGeometry(rect, XY_PLANE, { height: 5, bevel: 0 });
+  const beforeBB = analyzeManifold(flatFrame).boundingBox;
+
+  const bentFrame = bendGeometry(flatFrame, { axis: 'y', angleDeg: 18 });
+  const after = analyzeManifold(bentFrame);
+  assert.equal(after.isWatertight, true, 'Bent frame must remain strictly watertight');
+  assert.equal(after.openEdges, 0);
+  assert.equal(after.nonManifoldEdges, 0);
+  assert.ok(
+    after.boundingBox.depth > beforeBB.depth + 2.5,
+    `Bent Z depth (${after.boundingBox.depth.toFixed(2)} mm) must noticeably exceed flat depth (${beforeBB.depth.toFixed(2)} mm)`
+  );
+
+  flatFrame.dispose();
+  bentFrame.dispose();
+});
+
+test('[V270-04] Multi-segment rounded Extrude (bevel 1.2 mm) stays watertight with smooth rounded edge rings', () => {
+  const rect = ensureCCW(generatePointsFromParams('rectangle', { cx: 0, cy: 0, width: 40, height: 24, angleDeg: 0 }));
+  const smoothGeo = createExtrudeGeometry(rect, XZ_PLANE, { height: 12, bevel: 1.2, bevelSegments: 3 });
+  const singleGeo = createExtrudeGeometry(rect, XZ_PLANE, { height: 12, bevel: 1.2, bevelSegments: 1 });
+
+  const check = analyzeManifold(smoothGeo);
+  assert.equal(check.isWatertight, true, 'Multi-segment rounded extrude must be watertight');
+  assert.equal(check.openEdges, 0);
+  assert.equal(check.nonManifoldEdges, 0);
+  assert.ok(
+    smoothGeo.getAttribute('position').count > singleGeo.getAttribute('position').count,
+    '3-segment bevel must emit more smooth arc vertices than 1-segment bevel'
+  );
+
+  smoothGeo.dispose();
+  singleGeo.dispose();
+});
+
+test('[V270-05] Live Ribbon parameter edit + Linked Mirror X sync + Undo preserves watertightness and disposes old geometry', () => {
+  const state = new AppState();
+  state.mirror = { x: true, y: false, z: false, merge: false };
+  const ptsL = [new THREE.Vector3(25, 0, 0), new THREE.Vector3(25, 0, -50), new THREE.Vector3(25, -8, -70)];
+  const geoL = createRibbonGeometry(ptsL, { width: 4, thickness: 4, profile: 'pill', planeNormal: new THREE.Vector3(1, 0, 0) });
+  const geoR = createMirroredGeometry(geoL, { x: true, y: false, z: false });
+  const pairId = nextId('mpair');
+
+  const solidL = {
+    id: 'rib_L',
+    name: 'Left Temple',
+    visible: true,
+    kind: 'ribbon',
+    geometry: geoL,
+    meta: {
+      sourceType: 'ribbon',
+      mirrorPairId: pairId,
+      width: 4,
+      thickness: 4,
+      profile: 'pill',
+      ribbonParams: { profile: 'pill', width: 4, thickness: 4, startScale: 1.0, midScale: 1.0, endScale: 1.0 },
+    },
+    colorIndex: 0,
+    position: new THREE.Vector3(),
+    rotation: new THREE.Euler(),
+    scale: new THREE.Vector3(1, 1, 1),
+  };
+  const solidR = {
+    id: 'rib_R',
+    name: 'Right Temple',
+    visible: true,
+    kind: 'ribbon',
+    geometry: geoR,
+    meta: { ...solidL.meta, ribbonParams: { ...solidL.meta.ribbonParams } },
+    colorIndex: 1,
+    position: new THREE.Vector3(),
+    rotation: new THREE.Euler(),
+    scale: new THREE.Vector3(1, 1, 1),
+  };
+  state.solids.set(solidL.id, solidL);
+  state.solids.set(solidR.id, solidR);
+  state.pushHistory();
+
+  let disposedOld = 0;
+  const origDisposeL = solidL.geometry.dispose.bind(solidL.geometry);
+  solidL.geometry.dispose = () => { disposedOld++; origDisposeL(); };
+  const origDisposeR = solidR.geometry.dispose.bind(solidR.geometry);
+  solidR.geometry.dispose = () => { disposedOld++; origDisposeR(); };
+
+  // Edit profile -> beveled & endScale -> 1.4 and sync Mirror X partner
+  const updatedL = createRibbonGeometry(ptsL, {
+    width: 5,
+    thickness: 4,
+    profile: 'beveled',
+    planeNormal: new THREE.Vector3(1, 0, 0),
+    startScale: 1.0,
+    midScale: 0.8,
+    endScale: 1.4,
+  });
+  solidL.geometry.dispose();
+  solidL.geometry = updatedL;
+  solidL.meta.profile = 'beveled';
+  solidL.meta.ribbonParams = { ...solidL.meta.ribbonParams, profile: 'beveled', width: 5, midScale: 0.8, endScale: 1.4 };
+  syncMirrorGeometryAcrossX(solidL, solidR);
+  solidR.meta.profile = 'beveled';
+  solidR.meta.ribbonParams = { ...solidL.meta.ribbonParams };
+  state.pushHistory();
+
+  assert.equal(disposedOld, 2, 'Both primary and mirror partner old geometries must be disposed');
+  assert.equal(analyzeManifold(solidL.geometry).isWatertight, true);
+  assert.equal(analyzeManifold(solidR.geometry).isWatertight, true);
+
+  // Undo restores original pill profile cleanly
+  const prevSnap = state.undoSnapshot();
+  assert.ok(prevSnap);
+  const restored = sanitizeSnapshot(prevSnap);
+  const restoredL = restored.solids.find((s) => s.id === 'rib_L');
+  assert.equal(restoredL.meta.ribbonParams.profile, 'pill');
+  assert.equal(restoredL.meta.ribbonParams.endScale, 1.0);
+  assert.equal(analyzeManifold(restoredL.geometry).isWatertight, true);
+
+  for (const s of restored.solids) s.geometry.dispose();
+  solidL.geometry.dispose();
+  solidR.geometry.dispose();
 });

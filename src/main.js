@@ -5,7 +5,8 @@ import { autoCleanSketch, smoothOrganicStroke, generatePointsFromParams, ensureC
 import { createExtrudeGeometry } from './geometry/extrude.js';
 import { createTubeGeometry, createRibbonGeometry } from './geometry/tube.js';
 import { createLoftGeometry } from './geometry/loft.js';
-import { performBoolean, evaluateLiveBooleanMode } from './geometry/boolean.js';
+import { performBoolean, evaluateLiveBooleanMode, boxesOverlapWorld, unionMultipleGeometries } from './geometry/boolean.js';
+import { bendGeometry } from './geometry/bend.js';
 import { createMirroredGeometry, getActiveMirrorCombos, findLinkedMirrorPartner, mirrorTransformAcrossX, syncMirrorGeometryAcrossX } from './geometry/mirror.js';
 import { analyzeManifold, plane2DTo3D } from './geometry/manifold.js';
 import { computeSceneSolidMetrics } from './geometry/metricsCache.js';
@@ -658,37 +659,45 @@ class SketchCADApp {
     try {
       const width = this.state.defaultRibbonWidth || 4;
       const thickness = this.state.defaultRibbonThickness || 4;
-      const profile = this.state.defaultRibbonProfile || 'rectangular';
+      const profile = this.state.defaultRibbonProfile || 'pill';
       const pts3 = pts2D.map((p) => plane2DTo3D(p, plane));
-      // When an open ribbon starts or ends snapped to an existing solid/ribbon,
-      // seat the endpoint 1.0 mm into the target body for a gap-free printable bond.
-      if (!closed && pts3.length >= 2) {
-        if (snapInfo?.startSnappedToSolid) {
-          const dir0 = new THREE.Vector3().subVectors(pts3[0], pts3[1]);
-          if (dir0.lengthSq() > 1e-4) pts3[0].addScaledVector(dir0.normalize(), 1.0);
-        }
-        if (snapInfo?.endSnappedToSolid) {
-          const last = pts3.length - 1;
-          const dir1 = new THREE.Vector3().subVectors(pts3[last], pts3[last - 1]);
-          if (dir1.lengthSq() > 1e-4) pts3[last].addScaledVector(dir1.normalize(), 1.0);
-        }
-      }
+      const embedStart = !closed && snapInfo?.startSnappedToSolid ? 1.5 : 0;
+      const embedEnd = !closed && snapInfo?.endSnappedToSolid ? 1.5 : 0;
       const geo = createRibbonGeometry(pts3, {
         width,
         thickness,
         profile,
         closed,
         planeNormal: plane.normal,
+        startScale: 1.0,
+        midScale: 1.0,
+        endScale: 1.0,
+        embedStart,
+        embedEnd,
       });
+      const serializedPts3 = pts3.map((p) => [p.x, p.y, p.z]);
       const meta = {
         sourceType: 'ribbon',
         width,
         thickness,
         profile,
         closed,
-        points3D: pts3.map((p) => [p.x, p.y, p.z]),
+        points3D: serializedPts3,
         plane: serializePlane(plane),
         hostSolidId: snapInfo?.hostSolidId || null,
+        ribbonParams: {
+          points3D: serializedPts3,
+          planeNormal: [plane.normal.x, plane.normal.y, plane.normal.z],
+          profile,
+          width,
+          thickness,
+          startScale: 1.0,
+          midScale: 1.0,
+          endScale: 1.0,
+          closed,
+          embedStart,
+          embedEnd,
+        },
       };
       const solid = this.addSolidWithMirror(`Ribbon ${this.state.solids.size + 1}`, 'ribbon', geo, meta);
       this.state.selectedIds = [solid.id];
@@ -1213,36 +1222,131 @@ class SketchCADApp {
     }
   }
 
-  updateRibbonDimensions(solid, newWidth, newThickness, newProfile = null) {
+  updateRibbonDimensions(solid, newWidth, newThickness, newProfile = null, taper = null) {
     if (!solid || solid.meta?.sourceType !== 'ribbon') return;
+    const rp = solid.meta.ribbonParams || {};
     const w = Math.max(0.6, Math.round(newWidth * 100) / 100);
     const t = Math.max(0.6, Math.round(newThickness * 100) / 100);
-    const profile = newProfile || solid.meta.profile || 'rectangular';
+    const profile = newProfile || rp.profile || solid.meta.profile || 'pill';
+    const clampScale = (v, fallback) => {
+      const n = Number(v ?? fallback);
+      return Number.isFinite(n) ? Math.round(Math.max(0.3, Math.min(2.0, n)) * 100) / 100 : fallback;
+    };
+    const startScale = clampScale(taper?.startScale, rp.startScale ?? 1.0);
+    const midScale = clampScale(taper?.midScale, rp.midScale ?? 1.0);
+    const endScale = clampScale(taper?.endScale, rp.endScale ?? 1.0);
+    const embedStart = Number(rp.embedStart || 0);
+    const embedEnd = Number(rp.embedEnd || 0);
     try {
       const plane = deserializePlane(solid.meta.plane);
-      const pts3 = solid.meta.points3D.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+      const planeNormal = Array.isArray(rp.planeNormal) && rp.planeNormal.length === 3
+        ? new THREE.Vector3(...rp.planeNormal)
+        : plane.normal;
+      const srcPts = rp.points3D || solid.meta.points3D || [];
+      const pts3 = srcPts.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
       const geo = createRibbonGeometry(pts3, {
         width: w,
         thickness: t,
         profile,
-        closed: Boolean(solid.meta.closed),
-        planeNormal: plane.normal,
+        closed: Boolean(rp.closed ?? solid.meta.closed),
+        planeNormal,
+        startScale,
+        midScale,
+        endScale,
+        embedStart,
+        embedEnd,
       });
+      const check = analyzeManifold(geo);
+      if (!check.isWatertight) {
+        geo.dispose();
+        this.ui.showToast('Ribbon update produced open edges and was reverted.');
+        return;
+      }
       solid.geometry.dispose();
       solid.geometry = geo;
       solid.meta.width = w;
       solid.meta.thickness = t;
       solid.meta.profile = profile;
+      solid.meta.ribbonParams = {
+        ...rp,
+        points3D: srcPts,
+        planeNormal: [planeNormal.x, planeNormal.y, planeNormal.z],
+        profile,
+        width: w,
+        thickness: t,
+        startScale,
+        midScale,
+        endScale,
+        closed: Boolean(rp.closed ?? solid.meta.closed),
+        embedStart,
+        embedEnd,
+      };
       const partner = this.getActiveMirrorPartner(solid);
       if (partner) {
         syncMirrorGeometryAcrossX(solid, partner);
-        partner.meta = { ...partner.meta, width: w, thickness: t, profile };
+        partner.meta = {
+          ...partner.meta,
+          width: w,
+          thickness: t,
+          profile,
+          ribbonParams: {
+            ...solid.meta.ribbonParams,
+            points3D: srcPts.map((p) => [-p[0], p[1], p[2]]),
+            planeNormal: [-planeNormal.x, planeNormal.y, planeNormal.z],
+          },
+        };
       }
       this.state.pushHistory();
       this.refreshUI();
-      this.ui.showToast(`Ribbon updated: ${w} × ${t} mm`);
+      this.ui.showToast(`Ribbon updated: ${w} × ${t} mm (${profile})`);
     } catch (err) {
       this.ui.showToast(`Ribbon update failed: ${err.message}`);
+    }
+  }
+
+  bendSolid(solid, { axis = 'y', angleDeg = 0 } = {}) {
+    if (!solid) return false;
+    const deg = Number(angleDeg);
+    if (!Number.isFinite(deg) || Math.abs(deg) < 0.05) {
+      this.ui.showToast('Enter a non-zero bend angle.');
+      return false;
+    }
+    let baked = null;
+    let bent = null;
+    try {
+      const mat = new THREE.Matrix4().compose(
+        solid.position,
+        new THREE.Quaternion().setFromEuler(solid.rotation),
+        solid.scale
+      );
+      baked = solid.geometry.clone();
+      baked.applyMatrix4(mat);
+      bent = bendGeometry(baked, { axis, angleDeg: deg });
+
+      solid.geometry.dispose();
+      solid.geometry = bent;
+      bent = null;
+      solid.position.set(0, 0, 0);
+      solid.rotation.set(0, 0, 0);
+      solid.scale.set(1, 1, 1);
+      solid.meta = { ...solid.meta, bendAxis: axis, bendAngleDeg: deg };
+
+      const partner = this.getActiveMirrorPartner(solid);
+      if (partner) {
+        syncMirrorGeometryAcrossX(solid, partner);
+        partner.meta = { ...partner.meta, bendAxis: axis, bendAngleDeg: axis === 'y' ? -deg : deg };
+      }
+
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Applied Curve / Bend (${deg > 0 ? '+' : ''}${deg.toFixed(0)}° around ${axis.toUpperCase()}).`);
+      return true;
+    } catch (err) {
+      this.ui.showToast(`Bend failed: ${err.message}`);
+      return false;
+    } finally {
+      baked?.dispose();
+      bent?.dispose();
     }
   }
 
@@ -1524,8 +1628,40 @@ class SketchCADApp {
     const solids = this.state.selectedIds
       .map((id) => this.state.solids.get(id))
       .filter(Boolean);
+    if (operation === 'union' && solids.length > 2) {
+      // Multi-select Union (3+ solids) via smart overlap-first union
+      const worldGeos = solids.map((s) => {
+        const m = new THREE.Matrix4().compose(s.position, new THREE.Quaternion().setFromEuler(s.rotation), s.scale);
+        const g = s.geometry.clone();
+        g.applyMatrix4(m);
+        return g;
+      });
+      try {
+        const { geometry: mergedGeo, hadDisjointShells } = unionMultipleGeometries(worldGeos);
+        if (!analyzeManifold(mergedGeo).isWatertight) {
+          mergedGeo.dispose();
+          this.ui.showToast('Operation created open edges and was reverted to keep your model printable.', 4500);
+          return;
+        }
+        for (const s of solids) {
+          s.geometry.dispose();
+          this.state.solids.delete(s.id);
+        }
+        const out = this.createSolidRecord(`Union ${this.state.solids.size + 1}`, 'boolean', mergedGeo, { operation: 'union', mergedCount: solids.length });
+        this.state.solids.set(out.id, out);
+        this.state.selectedIds = [out.id];
+        this.state.pushHistory();
+        this.refreshUI();
+        this.ui.showToast(hadDisjointShells ? 'Merged into 1 body (disjoint shells)' : `Merged ${solids.length} solids into 1 watertight body.`);
+      } catch (err) {
+        this.ui.showToast(`Boolean failed: ${err.message}`);
+      } finally {
+        for (const g of worldGeos) g.dispose();
+      }
+      return;
+    }
     if (solids.length !== 2) {
-      this.ui.showToast('Select exactly 2 solids for Boolean operation.');
+      this.ui.showToast(operation === 'union' ? 'Select 2 or more solids to Union.' : 'Select exactly 2 solids for Boolean operation.');
       return;
     }
     let resultGeo = null;
@@ -1534,6 +1670,7 @@ class SketchCADApp {
       const [a, b] = solids;
       const matA = new THREE.Matrix4().compose(a.position, new THREE.Quaternion().setFromEuler(a.rotation), a.scale);
       const matB = new THREE.Matrix4().compose(b.position, new THREE.Quaternion().setFromEuler(b.rotation), b.scale);
+      const wereDisjoint = operation === 'union' && !boxesOverlapWorld(a.geometry, matA, b.geometry, matB);
       resultGeo = performBoolean(a.geometry, matA, b.geometry, matB, operation);
       const check = analyzeManifold(resultGeo);
       if (!check.isWatertight) {
@@ -1598,7 +1735,7 @@ class SketchCADApp {
       this.state.selectedIds = [out.id];
       this.state.pushHistory();
       this.refreshUI();
-      this.ui.showToast(`Boolean ${operation} completed.`);
+      this.ui.showToast(wereDisjoint ? 'Merged into 1 body (disjoint shells)' : `Boolean ${operation} completed.`);
     } catch (err) {
       resultGeo?.dispose();
       partnerRes?.dispose();
@@ -2162,7 +2299,7 @@ class SketchCADApp {
       return null;
     }
 
-    const toWorldGeo = (s) => {
+    const worldGeos = visibleSolids.map((s) => {
       const m = new THREE.Matrix4().compose(
         s.position,
         new THREE.Quaternion().setFromEuler(s.rotation),
@@ -2171,28 +2308,15 @@ class SketchCADApp {
       const g = s.geometry.clone();
       g.applyMatrix4(m);
       return g;
-    };
+    });
 
-    const identity = new THREE.Matrix4();
-    let accGeo = toWorldGeo(visibleSolids[0]);
     try {
-      for (let i = 1; i < visibleSolids.length; i++) {
-        const nextGeo = toWorldGeo(visibleSolids[i]);
-        let merged;
-        try {
-          merged = performBoolean(accGeo, identity, nextGeo, identity, 'union');
-        } finally {
-          nextGeo.dispose();
-        }
-        const check = analyzeManifold(merged);
-        if (!check.isWatertight) {
-          merged.dispose();
-          accGeo.dispose();
-          this.ui.showToast('Merge created open edges and was reverted to keep your model printable.', 4500);
-          return null;
-        }
+      const { geometry: accGeo, hadDisjointShells } = unionMultipleGeometries(worldGeos);
+      const check = analyzeManifold(accGeo);
+      if (!check.isWatertight) {
         accGeo.dispose();
-        accGeo = merged;
+        this.ui.showToast('Merge created open edges and was reverted to keep your model printable.', 4500);
+        return null;
       }
 
       for (const s of visibleSolids) {
@@ -2204,12 +2328,17 @@ class SketchCADApp {
       this.state.selectedIds = [mergedSolid.id];
       this.state.pushHistory();
       this.refreshUI();
-      this.ui.showToast(`Merged ${visibleSolids.length} visible solids into 1 watertight body.`);
+      this.ui.showToast(
+        hadDisjointShells
+          ? 'Merged into 1 body (disjoint shells)'
+          : `Merged ${visibleSolids.length} visible solids into 1 watertight body.`
+      );
       return mergedSolid;
     } catch (err) {
-      accGeo?.dispose();
       this.ui.showToast(`Merge failed: ${err.message}`);
       return null;
+    } finally {
+      for (const g of worldGeos) g.dispose();
     }
   }
 

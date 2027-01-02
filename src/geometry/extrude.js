@@ -117,15 +117,30 @@ export function createExtrudeGeometry(points2D, plane, options = {}) {
   const h0 = Math.min(0, height);
   const h1 = Math.max(0, height);
 
-  // Build ordered ring stack from bottom (h0) to top (h1)
+  // Build ordered ring stack from bottom (h0) to top (h1) with multi-segment rounded bevel
+  const bevelSegments = Math.max(1, Math.min(5, Math.round(Number(options.bevelSegments ?? 3) || 3)));
   const rings = [];
   if (bevel > 0.05) {
-    const inset = insetContourCCW(contour, bevel);
-    if (polygonAreaSigned(inset) > 1e-3 && !hasSelfIntersection2D(inset, true)) {
-      rings.push({ pts: inset, z: h0 });
-      rings.push({ pts: contour, z: h0 + bevel });
-      rings.push({ pts: contour, z: h1 - bevel });
-      rings.push({ pts: inset, z: h1 });
+    const maxInset = insetContourCCW(contour, bevel);
+    if (polygonAreaSigned(maxInset) > 1e-3 && !hasSelfIntersection2D(maxInset, true)) {
+      // Bottom rounded bevel arc: k=0 (h0, inset=bevel) -> k=bevelSegments (h0+bevel, inset=0)
+      for (let k = 0; k <= bevelSegments; k++) {
+        const phi = (k / bevelSegments) * (Math.PI * 0.5);
+        const insetDist = bevel * (1 - Math.sin(phi));
+        const z = h0 + bevel * (1 - Math.cos(phi));
+        const pts = k === 0 ? maxInset : k === bevelSegments ? contour : insetContourCCW(contour, insetDist);
+        rings.push({ pts, z });
+      }
+      // Top rounded bevel arc: k=0 (h1-bevel, inset=0) -> k=bevelSegments (h1, inset=bevel)
+      for (let k = 0; k <= bevelSegments; k++) {
+        const phi = (k / bevelSegments) * (Math.PI * 0.5);
+        const insetDist = bevel * (1 - Math.cos(phi));
+        const z = h1 - bevel + bevel * Math.sin(phi);
+        // Skip duplicate ring if flat side height is near zero
+        if (k === 0 && Math.abs(z - rings[rings.length - 1].z) < 1e-4) continue;
+        const pts = k === 0 ? contour : k === bevelSegments ? maxInset : insetContourCCW(contour, insetDist);
+        rings.push({ pts, z });
+      }
     } else {
       bevel = 0;
     }
