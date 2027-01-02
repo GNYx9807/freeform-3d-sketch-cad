@@ -18,7 +18,7 @@ import { getSketchWorldPoints, tryAutoChainSketch } from './sketch/chain.js';
 import { AutosaveManager, requestPersistentStorage } from './storage/autosave.js';
 import { FloatingNumpad } from './ui/floatingNumpad.js';
 import { LongPressMenu } from './ui/LongPressMenu.js';
-import { SceneManager, createWebGLRendererWithDiagnostics } from './scene/SceneManager.js';
+import { SceneManager, createWebGLRendererWithDiagnostics, getBlockedRecoveryGuidance, markWebGLCrashRecovery } from './scene/SceneManager.js';
 import { InputRouter } from './interaction/inputRouter.js';
 import { loadTemplateData } from './scene/templates.js';
 import { UIController } from './ui/UIController.js';
@@ -31,10 +31,22 @@ const BOOT_FLAG_KEY = 'sketch3d_booting';
 function showFatalRecoveryOverlay(title, detail, techDetail = '') {
   const overlay = document.getElementById('fatal-recovery-overlay');
   const titleEl = document.getElementById('fatal-title');
+  const descEl = document.getElementById('fatal-desc');
   const detailEl = document.getElementById('fatal-detail');
   const techEl = document.getElementById('fatal-tech-detail');
+
+  const blockedGuidance = getBlockedRecoveryGuidance(techDetail || detail);
+  if (blockedGuidance) {
+    markWebGLCrashRecovery();
+  }
+
   if (titleEl && title) titleEl.textContent = title;
-  if (detailEl) detailEl.textContent = String(detail || 'Unknown error');
+  if (descEl) {
+    descEl.textContent = blockedGuidance
+      ? blockedGuidance
+      : 'An unexpected error or WebGL context loss interrupted rendering. Your latest drawing is saved locally.';
+  }
+  if (detailEl) detailEl.textContent = String(blockedGuidance || detail || 'Unknown error');
   if (techEl) {
     const clean = String(techDetail || '').trim();
     techEl.textContent = clean ? `Details: ${clean}` : '';
@@ -102,21 +114,27 @@ class SketchCADApp {
         this.refreshUI();
       },
       onCommitSketchDimension: (id, v1, field, v2) => this.resizeSelectedSketchDimension(id, v1, field, v2),
-      onContextLost: () => {
+      onContextLostPending: () => {
         this.inputRouter?.cancelStroke?.();
         this.autosave?.flush?.();
+        this.ui.showToast('GPU reset detected — waiting for automatic recovery...', 3000);
+      },
+      onContextLostFatal: () => {
         showFatalRecoveryOverlay(
           'WebGL Context Lost',
-          'Browser paused 3D rendering due to memory pressure or backgrounding. Your latest drawing is saved locally.'
+          'Safe GPU Mode will activate automatically on reload. Your latest drawing is saved locally.'
         );
       },
-      onContextRestored: () => {
+      onContextRestored: (profile) => {
         hideFatalRecoveryOverlay();
+        this.ui.syncSafeGpuUI(profile || this.sceneMgr.gpuProfile);
         this.refreshUI();
         this.sceneMgr.requestRender();
-        this.ui.showToast('3D graphics context restored.');
+        this.ui.showToast('3D view restored in Safe GPU Mode', 3500);
       },
     }, prebuiltWebGL);
+
+    this.ui.syncSafeGpuUI(this.sceneMgr.gpuProfile);
 
     const liveCanvas = this.sceneMgr.canvas;
     this.inputRouter = new InputRouter(liveCanvas, this.sceneMgr.camera, this.sceneMgr.controls, this.sceneMgr.workplane, {
@@ -2082,6 +2100,25 @@ class SketchCADApp {
     this.state.fingerDraw = !this.state.fingerDraw;
     this.refreshUI();
     this.ui.showToast(this.state.fingerDraw ? 'Finger Draw ON (touch draws)' : 'Finger Draw OFF (touch orbits)');
+  }
+
+  toggleSafeGpuMode() {
+    const nextMode = this.sceneMgr.safeGpuActive ? 'off' : 'on';
+    const { profile, needsReloadForAntialias } = this.sceneMgr.setSafeGpuMode(nextMode);
+    this.ui.syncSafeGpuUI(profile);
+    if (profile.safeGpuActive) {
+      this.ui.showToast(
+        needsReloadForAntialias
+          ? 'Safe GPU Mode ON (DPR 1×, 60 FPS cap). Reload to disable antialiasing.'
+          : 'Safe GPU Mode ON (DPR 1×, 60 FPS cap, shadows off).'
+      );
+    } else {
+      this.ui.showToast(
+        needsReloadForAntialias
+          ? 'Safe GPU Mode OFF. Reload to restore antialiasing.'
+          : 'Safe GPU Mode OFF.'
+      );
+    }
   }
 
   selectSingle(id, additive = false) {

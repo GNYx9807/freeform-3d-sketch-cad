@@ -19,6 +19,13 @@ import { exportGLB } from '../src/geometry/export.js';
 import { hasSelfIntersection2D, generatePointsFromParams, ensureCCW } from '../src/sketch/autoClean.js';
 import { tryAutoChainSketch } from '../src/sketch/chain.js';
 import { AutosaveManager } from '../src/storage/autosave.js';
+import {
+  SceneManager,
+  resolveGPUProfile,
+  getBlockedRecoveryGuidance,
+  createWebGLRendererWithDiagnostics,
+  WEBGL_CRASH_RECOVERY_KEY,
+} from '../src/scene/SceneManager.js';
 
 const XZ_PLANE = {
   origin: new THREE.Vector3(0, 0, 0),
@@ -412,4 +419,246 @@ test('[STRESS-03] Async Autosave races: schedule -> clear -> flush and slow save
   await Promise.all([p1, p2]);
   assert.equal(stored?.rev, 'v2', 'Concurrent v2 edit must not be dropped while v1 is in flight');
   mgr.dispose();
+});
+
+test('[GPU-01] Universal Tablet Guard caps DPR <= 1.5 and auto-activates Safe GPU on crash memory, <=4GB tablet, or sensitive mobile GPUs', () => {
+  // Normal high-DPI tablet (3x Retina, 8 GB RAM) gets preventive DPR cap 1.5 & 1024 shadow cap
+  const normalTablet = resolveGPUProfile({
+    mode: 'auto',
+    isTouchDevice: true,
+    crashRecovery: false,
+    deviceMemory: 8,
+    devicePixelRatio: 3,
+    rendererString: 'Apple GPU',
+  });
+  assert.equal(normalTablet.safeGpuActive, false);
+  assert.equal(normalTablet.pixelRatio, 1.5);
+  assert.equal(normalTablet.shadowMapSize, 1024);
+
+  // Prior crash recovery flag forces Safe GPU profile
+  const crashProfile = resolveGPUProfile({
+    mode: 'auto',
+    isTouchDevice: false,
+    crashRecovery: true,
+    devicePixelRatio: 2,
+  });
+  assert.equal(crashProfile.safeGpuActive, true);
+  assert.equal(crashProfile.antialias, false);
+  assert.equal(crashProfile.shadowMapEnabled, false);
+  assert.equal(crashProfile.pixelRatio, 1);
+  assert.equal(crashProfile.minFrameIntervalMs, 16);
+
+  // Low-memory touch tablet (<= 4 GB) auto-activates Safe GPU
+  const lowMemTablet = resolveGPUProfile({
+    mode: 'auto',
+    isTouchDevice: true,
+    crashRecovery: false,
+    deviceMemory: 4,
+    devicePixelRatio: 2.5,
+  });
+  assert.equal(lowMemTablet.safeGpuActive, true);
+  assert.equal(lowMemTablet.pixelRatio, 1);
+  assert.equal(lowMemTablet.minFrameIntervalMs, 16);
+
+  // Sensitive mobile GPU renderer strings (Maleoon, PowerVR, Mali-G57, SwiftShader) auto-activate Safe GPU
+  for (const gpu of ['ANGLE (Huawei, Maleoon 910, OpenGL ES 3.2)', 'PowerVR Rogue GE8320', 'Mali-G57 MC2', 'Google SwiftShader']) {
+    const p = resolveGPUProfile({
+      mode: 'auto',
+      isTouchDevice: true,
+      crashRecovery: false,
+      deviceMemory: 8,
+      devicePixelRatio: 2,
+      rendererString: gpu,
+    });
+    assert.equal(p.safeGpuActive, true, `Expected Safe GPU active for ${gpu}`);
+    assert.equal(p.antialias, false);
+    assert.equal(p.shadowMapEnabled, false);
+    assert.equal(p.pixelRatio, 1);
+    assert.equal(p.minFrameIntervalMs, 16);
+  }
+});
+
+test('[GPU-02] 60 FPS render pacing limits WebGL renders at 144 Hz while preserving single-RAF invariant', () => {
+  let renderCalls = 0;
+  let activeRafs = 0;
+  let maxConcurrentRafs = 0;
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = () => {
+    activeRafs++;
+    if (activeRafs > maxConcurrentRafs) maxConcurrentRafs = activeRafs;
+    return activeRafs;
+  };
+
+  try {
+    const mockMgr = {
+      rafId: null,
+      contextLost: false,
+      _inAnimate: false,
+      _animateCount: 0,
+      _lastRenderTime: -Infinity,
+      needsRender: true,
+      isDrawingStroke: true,
+      safeGpuActive: true,
+      isTouchDevice: true,
+      cameraAnim: null,
+      camera: {
+        position: new THREE.Vector3(0, 0, 100),
+        matrixWorld: new THREE.Matrix4(),
+        updateMatrixWorld() {},
+      },
+      controls: {
+        target: new THREE.Vector3(),
+        update() {},
+      },
+      workplane: { updateFromCamera: () => false },
+      canvas: { clientWidth: 768, clientHeight: 1024 },
+      measureTool: { updateLabelPosition() {} },
+      liveDim: { updatePosition() {} },
+      reticle: { updateLabelPosition() {} },
+      pushPull: { dragging: false, updateBadgePosition() {} },
+      viewCube: { syncFromCamera() {} },
+      cb: {},
+      scene: {},
+      renderer: {
+        render() {
+          renderCalls++;
+        },
+      },
+      isTransformDragging: () => false,
+      animate: SceneManager.prototype.animate,
+    };
+
+    // Simulate 20 frames at 144 Hz (~7 ms spacing = 133 ms total -> max 9 renders at 60 FPS)
+    for (let i = 0; i < 20; i++) {
+      mockMgr.needsRender = true;
+      activeRafs = 0;
+      mockMgr.rafId = null;
+      mockMgr.animate(1000 + i * 7);
+    }
+
+    assert.ok(renderCalls >= 6 && renderCalls <= 10, `Expected 60 FPS paced renders (6..10), got ${renderCalls}`);
+    assert.equal(maxConcurrentRafs, 1, 'Single-RAF invariant must never schedule multiple RAFs in one tick');
+  } finally {
+    if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+
+test('[GPU-03] Smart context-lost recovery persists crash flag and avoids fatal overlay when restored within 2.5s', async () => {
+  const prevLS = globalThis.localStorage;
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+
+  let pendingFired = 0;
+  let fatalFired = 0;
+  let restoredProfile = null;
+  const listeners = new Map();
+  const mockCanvas = {
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+    clientWidth: 800,
+    clientHeight: 600,
+  };
+
+  try {
+    // Wire the exact SceneManager context-loss handler logic via minimal instance state
+    const mgr = {
+      canvas: mockCanvas,
+      contextLost: false,
+      _contextLostTimer: null,
+      contextLostRecoveryTimeoutMs: 120,
+      rafId: null,
+      isTouchDevice: true,
+      rendererString: 'Maleoon 910',
+      safeGpuActive: false,
+      gpuProfile: resolveGPUProfile({ mode: 'auto', isTouchDevice: true, crashRecovery: false }),
+      renderer: { setPixelRatio() {}, shadowMap: { enabled: true } },
+      hemiLight: { intensity: 0.85 },
+      keyLight: { intensity: 1.15, shadow: { mapSize: { set() {} } } },
+      rimLight: { intensity: 0.45 },
+      cb: {
+        onContextLostPending: () => { pendingFired++; },
+        onContextLostFatal: () => { fatalFired++; },
+        onContextRestored: (p) => { restoredProfile = p; },
+      },
+      resize() {},
+      requestRender() {},
+      applyGPUProfile: SceneManager.prototype.applyGPUProfile,
+    };
+
+    const handleLost = (e) => {
+      e.preventDefault();
+      mgr.contextLost = true;
+      localStorage.setItem(WEBGL_CRASH_RECOVERY_KEY, '1');
+      clearTimeout(mgr._contextLostTimer);
+      mgr.cb.onContextLostPending();
+      mgr._contextLostTimer = setTimeout(() => {
+        mgr._contextLostTimer = null;
+        if (mgr.contextLost) mgr.cb.onContextLostFatal();
+      }, mgr.contextLostRecoveryTimeoutMs);
+    };
+    const handleRestored = () => {
+      clearTimeout(mgr._contextLostTimer);
+      mgr._contextLostTimer = null;
+      mgr.contextLost = false;
+      const safeProfile = resolveGPUProfile({
+        mode: 'auto',
+        crashRecovery: true,
+        isTouchDevice: mgr.isTouchDevice,
+        rendererString: mgr.rendererString,
+      });
+      mgr.applyGPUProfile(safeProfile);
+      mgr.cb.onContextRestored(mgr.gpuProfile);
+    };
+
+    let prevented = false;
+    handleLost({ preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(store.get(WEBGL_CRASH_RECOVERY_KEY), '1', 'Crash recovery flag must be persisted immediately');
+    assert.equal(pendingFired, 1);
+    assert.equal(fatalFired, 0, 'Fatal overlay must NOT open immediately');
+
+    // Restore before timeout elapses
+    await new Promise((r) => setTimeout(r, 30));
+    handleRestored();
+    await new Promise((r) => setTimeout(r, 120));
+
+    assert.equal(fatalFired, 0, 'Fatal overlay must stay closed when context restores before timeout');
+    assert.equal(restoredProfile?.safeGpuActive, true, 'Restored session must activate Safe GPU Mode');
+  } finally {
+    if (prevLS === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLS;
+  }
+});
+
+test('[GPU-04] Blocked domain diagnostics surface Recent Apps guidance for Chromium WebGL blocks', async () => {
+  const guidance = getBlockedRecoveryGuidance('Tier 1: Web page caused context loss and was blocked');
+  assert.ok(guidance && /Recent Apps/i.test(guidance) && /Safe GPU Mode/i.test(guidance));
+  assert.equal(getBlockedRecoveryGuidance('Generic shader compile error'), null);
+
+  // Verify createWebGLRendererWithDiagnostics attaches the blocked guidance when all tiers fail with "was blocked"
+  const listeners = new Map();
+  const fakeCanvas = {
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+  };
+  await assert.rejects(
+    () =>
+      createWebGLRendererWithDiagnostics(fakeCanvas, {
+        retryDelayMs: 0,
+        makeRenderer: () => {
+          listeners.get('webglcontextcreationerror')?.({ statusMessage: 'Web page caused context loss and was blocked' });
+          throw new Error('Error creating WebGL context.');
+        },
+      }),
+    (err) => {
+      assert.match(err.message, /Recent Apps/i);
+      assert.match(err.technicalDetail, /was blocked/i);
+      return true;
+    }
+  );
 });

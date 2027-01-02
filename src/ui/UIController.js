@@ -213,6 +213,11 @@ export class UIController {
       this.app.toggleFingerDraw();
     });
 
+    // Safe GPU Mode toggle
+    document.getElementById('btn-safe-gpu')?.addEventListener('click', () => {
+      this.app.toggleSafeGpuMode();
+    });
+
     // Transform gizmo modes
     document.querySelectorAll('[data-transform]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -532,6 +537,19 @@ export class UIController {
 
     document.getElementById('btn-duplicate').addEventListener('click', () => this.app.duplicateSelected());
     document.getElementById('btn-delete').addEventListener('click', () => this.app.deleteSelected());
+  }
+
+  syncSafeGpuUI(profile) {
+    const active = Boolean(profile?.safeGpuActive);
+    const btn = document.getElementById('btn-safe-gpu');
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(active));
+      btn.textContent = active ? 'Safe GPU: ON' : 'Safe GPU';
+    }
+    const badge = document.getElementById('safe-gpu-badge');
+    if (badge) {
+      badge.hidden = !active;
+    }
   }
 
   syncHeader(state, activePlaneLabel, surfaceLocked) {

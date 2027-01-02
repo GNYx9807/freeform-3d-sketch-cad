@@ -239,6 +239,12 @@ button svg {
   color: #fde68a;
 }
 
+.safe-gpu-badge {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: #10b981;
+  color: #6ee7b7;
+}
+
 .depth-group input[type="range"] {
   width: 84px;
   min-block-size: 24px;

@@ -13,6 +13,129 @@ import { ReferenceImageManager } from './referenceImage.js';
 import { ViewCubeController, getViewCubePose, computeZoomToFitPose, getNearestViewCubeFace } from '../ui/ViewCube.js';
 import { getSketchWorldPoints } from '../sketch/chain.js';
 
+export const SAFE_GPU_MODE_KEY = 'cad_safe_gpu_mode';
+export const WEBGL_CRASH_RECOVERY_KEY = 'cad_webgl_crash_recovery';
+export const SENSITIVE_MOBILE_GPU_RE = /maleoon|powervr|swiftshader|mali-g[356]\d/i;
+
+export function detectTouchDevice(env = {}) {
+  const isCoarse = env.isCoarsePointer ?? Boolean(typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches);
+  const touchPts = env.maxTouchPoints ?? (typeof navigator !== 'undefined' ? (navigator.maxTouchPoints || 0) : 0);
+  return Boolean(isCoarse || touchPts > 1);
+}
+
+export function getSavedSafeGpuMode(storage = typeof localStorage !== 'undefined' ? localStorage : null) {
+  try {
+    const val = storage?.getItem?.(SAFE_GPU_MODE_KEY);
+    if (val === 'on' || val === 'off' || val === 'auto') return val;
+  } catch {}
+  return 'auto';
+}
+
+export function getSavedCrashRecoveryFlag(storage = typeof localStorage !== 'undefined' ? localStorage : null) {
+  try {
+    return storage?.getItem?.(WEBGL_CRASH_RECOVERY_KEY) === '1';
+  } catch {}
+  return false;
+}
+
+export function markWebGLCrashRecovery(storage = typeof localStorage !== 'undefined' ? localStorage : null) {
+  try {
+    storage?.setItem?.(WEBGL_CRASH_RECOVERY_KEY, '1');
+  } catch {}
+}
+
+/**
+ * Pure GPU hardware profile resolver for desktop & all tablets (iPadOS, Android, HarmonyOS).
+ * Enforces preventive tablet caps in normal mode and auto-activates Safe GPU Mode on prior
+ * context loss, low-RAM touch devices (<= 4 GB), or sensitive mobile GPU drivers.
+ */
+export function resolveGPUProfile(env = {}) {
+  const mode = env.mode === 'on' || env.mode === 'off' ? env.mode : 'auto';
+  const isTouchDevice = env.isTouchDevice !== undefined ? Boolean(env.isTouchDevice) : detectTouchDevice(env);
+  const crashRecovery = env.crashRecovery !== undefined ? Boolean(env.crashRecovery) : getSavedCrashRecoveryFlag();
+  const rawMem = env.deviceMemory !== undefined ? env.deviceMemory : (typeof navigator !== 'undefined' ? navigator.deviceMemory : undefined);
+  const deviceMemory = Number.isFinite(Number(rawMem)) ? Number(rawMem) : undefined;
+  const rawDpr = env.devicePixelRatio !== undefined ? env.devicePixelRatio : (typeof window !== 'undefined' ? window.devicePixelRatio : 1);
+  const devicePixelRatio = Number.isFinite(Number(rawDpr)) && Number(rawDpr) > 0 ? Number(rawDpr) : 1;
+  const rendererString = typeof env.rendererString === 'string' ? env.rendererString : '';
+
+  let safeGpuActive = false;
+  let reason = 'normal';
+
+  if (mode === 'on') {
+    safeGpuActive = true;
+    reason = 'manual';
+  } else if (mode === 'off') {
+    safeGpuActive = false;
+    reason = 'manual-off';
+  } else {
+    if (crashRecovery) {
+      safeGpuActive = true;
+      reason = 'crash-recovery';
+    } else if (rendererString && SENSITIVE_MOBILE_GPU_RE.test(rendererString)) {
+      safeGpuActive = true;
+      reason = 'sensitive-gpu';
+    } else if (isTouchDevice && deviceMemory !== undefined && deviceMemory <= 4) {
+      safeGpuActive = true;
+      reason = 'low-memory-tablet';
+    }
+  }
+
+  const maxPixelRatio = safeGpuActive ? 1 : (isTouchDevice ? 1.5 : 2);
+  const pixelRatio = Math.max(1, Math.min(devicePixelRatio, maxPixelRatio));
+  const shadowMapEnabled = !safeGpuActive;
+  const shadowMapSize = safeGpuActive
+    ? 0
+    : isTouchDevice
+      ? (deviceMemory !== undefined && deviceMemory <= 4 ? 512 : 1024)
+      : 2048;
+  const minFrameIntervalMs = safeGpuActive ? 16 : 0;
+
+  return {
+    mode,
+    safeGpuActive,
+    reason,
+    isTouchDevice,
+    antialias: !safeGpuActive,
+    stencil: false,
+    preserveDrawingBuffer: false,
+    powerPreference: 'default',
+    failIfMajorPerformanceCaveat: false,
+    maxPixelRatio,
+    pixelRatio,
+    shadowMapEnabled,
+    shadowMapSize,
+    minFrameIntervalMs,
+  };
+}
+
+/**
+ * Pure helper: detects Chromium's domain-level WebGL block message and returns
+ * clear recovery instructions to avoid an infinite Reload loop.
+ */
+export function getBlockedRecoveryGuidance(techDetail = '') {
+  if (/blocked/i.test(String(techDetail || ''))) {
+    return 'Your browser temporarily blocked WebGL for this site after a GPU reset. Fully close the browser from Recent Apps and reopen it — Safe GPU Mode is now enabled automatically for your next session.';
+  }
+  return null;
+}
+
+export function readWebGLRendererString(renderer) {
+  try {
+    const gl = renderer?.getContext?.();
+    if (!gl) return '';
+    const dbg = gl.getExtension?.('WEBGL_debug_renderer_info');
+    if (dbg && dbg.UNMASKED_RENDERER_WEBGL) {
+      const unmasked = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+      if (typeof unmasked === 'string' && unmasked.trim()) return unmasked.trim();
+    }
+    const base = gl.getParameter?.(gl.RENDERER);
+    return typeof base === 'string' ? base.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Helper that listens for `webglcontextcreationerror` on `canvas` while invoking `tryCreateFn`.
  * Captures real browser statusMessage diagnostics even when the WebGL library throws a generic error.
@@ -54,18 +177,42 @@ export async function createWebGLRendererWithDiagnostics(canvas, options = {}) {
   const retryDelayMs = options.retryDelayMs ?? 250;
   const creationErrors = [];
   const makeRenderer = options.makeRenderer || ((opts) => new THREE.WebGLRenderer(opts));
+  let gpuProfile = options.gpuProfile || resolveGPUProfile({
+    mode: getSavedSafeGpuMode(),
+    crashRecovery: getSavedCrashRecoveryFlag(),
+  });
 
-  // Tier 1: Standard
-  const t1 = captureWebGLCreationError(canvas, (c) =>
-    makeRenderer({
-      canvas: c,
-      antialias: true,
-      powerPreference: 'default',
-      preserveDrawingBuffer: false,
-    })
-  );
+  const finalizeResult = (renderer, activeCanvas, tier, ultraLight) => {
+    const rendererString = readWebGLRendererString(renderer);
+    if (!gpuProfile.safeGpuActive && gpuProfile.mode === 'auto' && rendererString && SENSITIVE_MOBILE_GPU_RE.test(rendererString)) {
+      markWebGLCrashRecovery();
+      gpuProfile = resolveGPUProfile({
+        mode: gpuProfile.mode,
+        crashRecovery: true,
+        isTouchDevice: gpuProfile.isTouchDevice,
+        rendererString,
+      });
+    }
+    return { renderer, canvas: activeCanvas, tier, ultraLight: ultraLight || gpuProfile.safeGpuActive, gpuProfile, rendererString, creationErrors };
+  };
+
+  // Tier 1: Standard (or direct Safe GPU context when already active so fragile GPUs skip MSAA)
+  const tier1Opts = gpuProfile.safeGpuActive
+    ? {
+        antialias: false,
+        stencil: false,
+        powerPreference: 'default',
+        failIfMajorPerformanceCaveat: false,
+        preserveDrawingBuffer: false,
+      }
+    : {
+        antialias: true,
+        powerPreference: 'default',
+        preserveDrawingBuffer: false,
+      };
+  const t1 = captureWebGLCreationError(canvas, (c) => makeRenderer({ canvas: c, ...tier1Opts }));
   if (t1.ok) {
-    return { renderer: t1.result, canvas, tier: 1, ultraLight: false, creationErrors };
+    return finalizeResult(t1.result, canvas, 1, gpuProfile.safeGpuActive);
   }
   if (t1.statusMessage) creationErrors.push(`Tier 1: ${t1.statusMessage}`);
 
@@ -75,13 +222,14 @@ export async function createWebGLRendererWithDiagnostics(canvas, options = {}) {
     makeRenderer({
       canvas: c,
       antialias: false,
+      stencil: false,
       powerPreference: 'default',
       failIfMajorPerformanceCaveat: false,
       preserveDrawingBuffer: false,
     })
   );
   if (t2.ok) {
-    return { renderer: t2.result, canvas: c2, tier: 2, ultraLight: false, creationErrors };
+    return finalizeResult(t2.result, c2, 2, false);
   }
   if (t2.statusMessage) creationErrors.push(`Tier 2: ${t2.statusMessage}`);
 
@@ -102,14 +250,20 @@ export async function createWebGLRendererWithDiagnostics(canvas, options = {}) {
     })
   );
   if (t3.ok) {
-    return { renderer: t3.result, canvas: c3, tier: 3, ultraLight: true, creationErrors };
+    return finalizeResult(t3.result, c3, 3, true);
   }
   if (t3.statusMessage) creationErrors.push(`Tier 3: ${t3.statusMessage}`);
 
+  const techDetail = creationErrors.join(' | ') || t3.error?.message || 'Unknown WebGL initialization error';
+  const blockedMsg = getBlockedRecoveryGuidance(techDetail);
+  if (blockedMsg) {
+    markWebGLCrashRecovery();
+  }
   const err = new Error(
+    blockedMsg ||
     'Your browser could not allocate a WebGL 3D context (often caused by too many open 3D tabs or a recent GPU reset). Close extra tabs and restart your browser — your drawing is safely saved.'
   );
-  err.technicalDetail = creationErrors.join(' | ') || t3.error?.message || 'Unknown WebGL initialization error';
+  err.technicalDetail = techDetail;
   err.creationErrors = creationErrors;
   throw err;
 }
@@ -162,15 +316,16 @@ export class SceneManager {
     this.renderer = webgl.renderer;
     this.canvas = webgl.canvas;
     this.webglTier = webgl.tier || 1;
+    this.rendererString = webgl.rendererString || readWebGLRendererString(this.renderer);
+    this.gpuProfile = webgl.gpuProfile || resolveGPUProfile({
+      mode: getSavedSafeGpuMode(),
+      crashRecovery: getSavedCrashRecoveryFlag() || Boolean(webgl.ultraLight),
+      rendererString: this.rendererString,
+    });
+    this.safeGpuActive = Boolean(this.gpuProfile.safeGpuActive || webgl.ultraLight);
+    this.isTouchDevice = Boolean(this.gpuProfile.isTouchDevice);
+    this._initialAntialias = Boolean(this.gpuProfile.antialias && this.webglTier === 1);
     canvas = this.canvas;
-    if (webgl.ultraLight) {
-      this.renderer.shadowMap.enabled = false;
-      this.renderer.setPixelRatio(1);
-    } else {
-      const isCoarse = Boolean(window.matchMedia?.('(pointer: coarse)').matches);
-      const maxPixelRatio = isCoarse ? 1.5 : 2;
-      this.renderer.setPixelRatio(Math.max(1, Math.min(window.devicePixelRatio || 1, maxPixelRatio)));
-    }
     this.renderer.setSize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight, false);
 
     // Cleanly dispose GPU resources only on non-bfcache page destruction (never on bfcache/beforeunload)
@@ -186,11 +341,14 @@ export class SceneManager {
     };
     window.addEventListener('pagehide', this.handleUnload);
     this.contextLost = false;
+    this._contextLostTimer = null;
+    this.contextLostRecoveryTimeoutMs = 2500;
     this.needsRender = true;
     this.isDrawingStroke = false;
     this.rafId = null;
     this._inAnimate = false;
     this._animateCount = 0;
+    this._lastRenderTime = -Infinity;
     this.canvasRect = null;
     this.animate = this.animate.bind(this);
 
@@ -201,28 +359,49 @@ export class SceneManager {
         cancelAnimationFrame(this.rafId);
         this.rafId = null;
       }
+      markWebGLCrashRecovery();
+      clearTimeout(this._contextLostTimer);
+      this.cb.onContextLostPending?.();
       this.cb.onContextLost?.();
+      this._contextLostTimer = setTimeout(() => {
+        this._contextLostTimer = null;
+        if (this.contextLost) {
+          this.cb.onContextLostFatal?.();
+        }
+      }, this.contextLostRecoveryTimeoutMs);
     };
     this.handleContextRestored = () => {
+      clearTimeout(this._contextLostTimer);
+      this._contextLostTimer = null;
       this.contextLost = false;
+      // Automatically engage Safe GPU mitigations immediately on restore
+      const safeProfile = resolveGPUProfile({
+        mode: getSavedSafeGpuMode(),
+        crashRecovery: true,
+        isTouchDevice: this.isTouchDevice,
+        rendererString: this.rendererString,
+      });
+      this.applyGPUProfile(safeProfile);
       this.resize();
-      this.cb.onContextRestored?.();
+      this.cb.onContextRestored?.(this.gpuProfile);
       this.requestRender();
     };
     canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
     canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
 
-    // Studio Lighting
-    const hemi = new THREE.HemisphereLight(0xe2eeff, 0x1e2536, 0.85);
-    this.scene.add(hemi);
+    // Studio Lighting (balanced dynamically when Safe GPU disables shadows)
+    this.hemiLight = new THREE.HemisphereLight(0xe2eeff, 0x1e2536, 0.85);
+    this.scene.add(this.hemiLight);
 
-    const key = new THREE.DirectionalLight(0xffffff, 1.15);
-    key.position.set(140, 220, 120);
-    this.scene.add(key);
+    this.keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
+    this.keyLight.position.set(140, 220, 120);
+    this.scene.add(this.keyLight);
 
-    const rim = new THREE.DirectionalLight(0x60a5fa, 0.45);
-    rim.position.set(-140, 60, -160);
-    this.scene.add(rim);
+    this.rimLight = new THREE.DirectionalLight(0x60a5fa, 0.45);
+    this.rimLight.position.set(-140, 60, -160);
+    this.scene.add(this.rimLight);
+
+    this.applyGPUProfile(this.gpuProfile);
 
     // Subtle world origin axes
     const axes = new THREE.AxesHelper(24);
@@ -330,10 +509,12 @@ export class SceneManager {
     this.solidMeshes = new Map();
     this.raycaster = new THREE.Raycaster();
 
-    // Reusable pre-allocated live stroke preview buffer (zero per-frame geometry allocation)
+    // Reusable pre-allocated live stroke preview buffer (DynamicDrawUsage for mobile GPU safety)
     this.previewMaxPoints = 2048;
     const previewGeo = new THREE.BufferGeometry();
-    previewGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(this.previewMaxPoints * 3), 3));
+    const previewPosAttr = new THREE.BufferAttribute(new Float32Array(this.previewMaxPoints * 3), 3);
+    previewPosAttr.setUsage(THREE.DynamicDrawUsage);
+    previewGeo.setAttribute('position', previewPosAttr);
     previewGeo.setDrawRange(0, 0);
     const previewMat = new THREE.LineBasicMaterial({ color: 0xfbbf24 });
     this.previewLine = new THREE.Line(previewGeo, previewMat);
@@ -341,9 +522,11 @@ export class SceneManager {
     this.previewLine.frustumCulled = false;
     this.scene.add(this.previewLine);
 
-    // Pre-allocated live Mirror X preview line (zero per-frame allocation)
+    // Pre-allocated live Mirror X preview line (DynamicDrawUsage)
     const mirrorGeo = new THREE.BufferGeometry();
-    mirrorGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(this.previewMaxPoints * 3), 3));
+    const mirrorPosAttr = new THREE.BufferAttribute(new Float32Array(this.previewMaxPoints * 3), 3);
+    mirrorPosAttr.setUsage(THREE.DynamicDrawUsage);
+    mirrorGeo.setAttribute('position', mirrorPosAttr);
     mirrorGeo.setDrawRange(0, 0);
     const mirrorMat = new THREE.LineBasicMaterial({ color: 0xf87171, transparent: true, opacity: 0.85 });
     this.previewMirrorLine = new THREE.Line(mirrorGeo, mirrorMat);
@@ -353,7 +536,9 @@ export class SceneManager {
 
     // Pre-allocated 2-vertex cyan highlight line for snapped true outer feature edges
     const hovEdgeGeo = new THREE.BufferGeometry();
-    hovEdgeGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+    const hovEdgeAttr = new THREE.BufferAttribute(new Float32Array(6), 3);
+    hovEdgeAttr.setUsage(THREE.DynamicDrawUsage);
+    hovEdgeGeo.setAttribute('position', hovEdgeAttr);
     const hovEdgeMat = new THREE.LineBasicMaterial({ color: 0x22d3ee, depthTest: false, transparent: true, opacity: 0.95 });
     this.hoveredEdgeLine = new THREE.Line(hovEdgeGeo, hovEdgeMat);
     this.hoveredEdgeLine.visible = false;
@@ -362,7 +547,9 @@ export class SceneManager {
 
     // Pre-allocated 2-vertex axis alignment guide line for 0°/45°/90° & perpendicular lock
     const axisGuideGeo = new THREE.BufferGeometry();
-    axisGuideGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+    const axisGuideAttr = new THREE.BufferAttribute(new Float32Array(6), 3);
+    axisGuideAttr.setUsage(THREE.DynamicDrawUsage);
+    axisGuideGeo.setAttribute('position', axisGuideAttr);
     const axisGuideMat = new THREE.LineBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.65, depthTest: false });
     this.axisGuideLine = new THREE.Line(axisGuideGeo, axisGuideMat);
     this.axisGuideLine.visible = false;
@@ -380,6 +567,56 @@ export class SceneManager {
     }
     this.resize();
     this.requestRender();
+  }
+
+  applyGPUProfile(profile) {
+    this.gpuProfile = profile;
+    this.safeGpuActive = Boolean(profile.safeGpuActive);
+    this.isTouchDevice = Boolean(profile.isTouchDevice);
+
+    if (this.renderer) {
+      this.renderer.setPixelRatio(profile.pixelRatio);
+      if (this.renderer.shadowMap) {
+        this.renderer.shadowMap.enabled = false; // Studio uses shadowless PBR; strictly off in Safe GPU
+      }
+    }
+    if (this.keyLight?.shadow && profile.shadowMapSize > 0) {
+      this.keyLight.shadow.mapSize.set(profile.shadowMapSize, profile.shadowMapSize);
+    }
+    // Slightly boost Hemisphere + Key/Rim balance in Safe GPU Mode so 3D depth stays crisp
+    if (this.hemiLight && this.keyLight && this.rimLight) {
+      if (this.safeGpuActive) {
+        this.hemiLight.intensity = 1.0;
+        this.keyLight.intensity = 1.3;
+        this.rimLight.intensity = 0.6;
+      } else {
+        this.hemiLight.intensity = 0.85;
+        this.keyLight.intensity = 1.15;
+        this.rimLight.intensity = 0.45;
+      }
+    }
+    this.requestRender();
+  }
+
+  setSafeGpuMode(mode) {
+    const normalized = mode === 'on' || mode === 'off' ? mode : 'auto';
+    try {
+      localStorage.setItem(SAFE_GPU_MODE_KEY, normalized);
+      if (normalized === 'off') {
+        localStorage.removeItem(WEBGL_CRASH_RECOVERY_KEY);
+      }
+    } catch {}
+    const nextProfile = resolveGPUProfile({
+      mode: normalized,
+      crashRecovery: normalized === 'off' ? false : getSavedCrashRecoveryFlag(),
+      isTouchDevice: this.isTouchDevice,
+      rendererString: this.rendererString,
+    });
+    this.applyGPUProfile(nextProfile);
+    return {
+      profile: nextProfile,
+      needsReloadForAntialias: nextProfile.antialias !== this._initialAntialias,
+    };
   }
 
   createMirrorPlaneMesh(color, euler) {
@@ -585,7 +822,7 @@ export class SceneManager {
     return pose;
   }
 
-  animate() {
+  animate(now = performance.now()) {
     this.rafId = null;
     if (this.contextLost) return;
     this._inAnimate = true;
@@ -595,7 +832,7 @@ export class SceneManager {
     try {
       if (this.cameraAnim) {
         const a = this.cameraAnim;
-        const t = Math.min(1, (performance.now() - a.startTime) / a.durationMs);
+        const t = Math.min(1, (now - a.startTime) / a.durationMs);
         const ease = 1 - Math.pow(1 - t, 3);
         this.camera.position.lerpVectors(a.fromPos, a.toPos, ease);
         this.controls.target.lerpVectors(a.fromTarget, a.toTarget, ease);
@@ -623,41 +860,51 @@ export class SceneManager {
       }
 
       if (this.needsRender) {
-        this.needsRender = false;
-        this.camera.updateMatrixWorld();
-        const camEls = this.camera.matrixWorld.elements;
-        const lastEls = this._lastSyncedCamEls;
-        let camChanged = !lastEls;
-        if (!camChanged) {
-          for (let i = 0; i < 16; i++) {
-            if (Math.abs(camEls[i] - lastEls[i]) > 1e-6) {
-              camChanged = true;
-              break;
+        // 60 FPS WebGL render pacing for Safe GPU Mode or 120/144 Hz tablets during active drawing/dragging
+        const pace60 = this.safeGpuActive || (
+          this.isTouchDevice && (this.isDrawingStroke || this.isTransformDragging() || Boolean(this.pushPull?.dragging))
+        );
+        const minInterval = pace60 ? 16 : 0;
+        if (minInterval > 0 && (now - this._lastRenderTime) < minInterval) {
+          keepGoing = true;
+        } else {
+          this._lastRenderTime = now;
+          this.needsRender = false;
+          this.camera.updateMatrixWorld();
+          const camEls = this.camera.matrixWorld.elements;
+          const lastEls = this._lastSyncedCamEls;
+          let camChanged = !lastEls;
+          if (!camChanged) {
+            for (let i = 0; i < 16; i++) {
+              if (Math.abs(camEls[i] - lastEls[i]) > 1e-6) {
+                camChanged = true;
+                break;
+              }
             }
           }
-        }
-        const vpW = this.canvas.clientWidth || this.canvas.width;
-        const vpH = this.canvas.clientHeight || this.canvas.height;
-        const vpChanged = this._lastVpW !== vpW || this._lastVpH !== vpH;
+          const vpW = this.canvas.clientWidth || this.canvas.width;
+          const vpH = this.canvas.clientHeight || this.canvas.height;
+          const vpChanged = this._lastVpW !== vpW || this._lastVpH !== vpH;
 
-        if (camChanged) {
-          if (!this._lastSyncedCamEls) this._lastSyncedCamEls = new Float32Array(16);
-          this._lastSyncedCamEls.set(camEls);
-          this.viewCube?.syncFromCamera(this.camera);
+          if (camChanged) {
+            if (!this._lastSyncedCamEls) this._lastSyncedCamEls = new Float32Array(16);
+            this._lastSyncedCamEls.set(camEls);
+            this.viewCube?.syncFromCamera(this.camera);
+          }
+          if (camChanged || vpChanged) {
+            this._lastVpW = vpW;
+            this._lastVpH = vpH;
+            this.measureTool.updateLabelPosition(this.canvas);
+            this.liveDim.updatePosition();
+            this.reticle.updateLabelPosition();
+            this.pushPull.updateBadgePosition?.();
+          } else {
+            // Still update active dynamic badges when objects move while camera is static
+            this.liveDim.updatePosition();
+            this.pushPull.updateBadgePosition?.();
+          }
+          this.renderer.render(this.scene, this.camera);
         }
-        if (camChanged || vpChanged) {
-          this._lastVpW = vpW;
-          this._lastVpH = vpH;
-          this.measureTool.updateLabelPosition(this.canvas);
-          this.liveDim.updatePosition();
-          this.reticle.updateLabelPosition();
-          this.pushPull.updateBadgePosition?.();
-        } else {
-          // Still update active dynamic badges when objects move while camera is static
-          this.liveDim.updatePosition();
-          this.pushPull.updateBadgePosition?.();
-        }
-        this.renderer.render(this.scene, this.camera);
       }
     } finally {
       this._inAnimate = false;
@@ -702,7 +949,11 @@ export class SceneManager {
       return;
     }
     this.previewLine.material.color.setHex(snappedHighlight ? 0x34d399 : 0xfbbf24);
-    const count = Math.min(points2D.length, this.previewMaxPoints);
+    const count = Math.max(0, Math.min(points2D.length, this.previewMaxPoints));
+    if (count < 2) {
+      this.clearLiveStroke();
+      return;
+    }
     const posAttr = this.previewLine.geometry.getAttribute('position');
     const mirrorAttr = this.previewMirrorLine.geometry.getAttribute('position');
     const o = plane.origin;
@@ -1095,6 +1346,8 @@ export class SceneManager {
 
   dispose() {
     cancelAnimationFrame(this.rafId);
+    clearTimeout(this._contextLostTimer);
+    this._contextLostTimer = null;
     window.removeEventListener('pagehide', this.handleUnload);
     this.canvas.removeEventListener('pointercancel', this.handleTransformPointerCancel);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
