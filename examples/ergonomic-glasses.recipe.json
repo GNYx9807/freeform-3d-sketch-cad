@@ -1,0 +1,76 @@
+{
+  "version": 2,
+  "name": "Ergonomic Eyewear Frame",
+  "mode": "replace",
+  "parts": [
+    {
+      "id": "front_frame",
+      "name": "Curved Front Frame",
+      "type": "extrude",
+      "plane": "XY",
+      "depthOffset": -2.25,
+      "height": 4.5,
+      "bevel": 0.7,
+      "shape": {
+        "kind": "roundedRect",
+        "cx": 0,
+        "cy": 26,
+        "width": 132,
+        "height": 42,
+        "cornerRadius": 12
+      },
+      "holes": [
+        {
+          "kind": "oval",
+          "cx": -31,
+          "cy": 27,
+          "rx": 22,
+          "ry": 15,
+          "segments": 36
+        },
+        {
+          "kind": "oval",
+          "cx": 31,
+          "cy": 27,
+          "rx": 22,
+          "ry": 15,
+          "segments": 36
+        },
+        {
+          "kind": "oval",
+          "cx": 0,
+          "cy": 7,
+          "rx": 11,
+          "ry": 13,
+          "segments": 28
+        }
+      ],
+      "bend": {
+        "axis": "y",
+        "angleDeg": 14
+      }
+    },
+    {
+      "id": "temple_left",
+      "name": "Ergonomic Temple",
+      "type": "ribbon",
+      "profile": "pill",
+      "width": 5.5,
+      "thickness": 3.6,
+      "startScale": 1.25,
+      "midScale": 0.8,
+      "endScale": 1.05,
+      "embedStart": 2.0,
+      "planeNormal": [1, 0, 0],
+      "points3D": [
+        [-63.5, 34, -4.0],
+        [-64.5, 34, -55],
+        [-64.5, 33, -98],
+        [-63.0, 26, -118],
+        [-61.5, 16, -132]
+      ],
+      "mirrorX": true
+    }
+  ],
+  "operations": []
+}

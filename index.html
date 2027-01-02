@@ -79,7 +79,7 @@
               <hr class="menu-sep" />
               <button type="button" class="menu-item" id="btn-save-json" role="menuitem">Save Project (.f3d.json)</button>
               <button type="button" class="menu-item" id="btn-load-json" role="menuitem">Open Project (.f3d.json)</button>
-              <input type="file" id="file-load-json" accept=".f3d.json,.json,application/json" hidden />
+              <input type="file" id="file-load-json" accept=".f3d.json,.recipe.json,.json,application/json" hidden />
               <hr class="menu-sep" />
               <button type="button" class="menu-item" id="btn-import-mesh" role="menuitem">Import (.STL / .OBJ)</button>
               <input type="file" id="file-import-mesh" accept=".stl,.obj" hidden />
@@ -394,7 +394,10 @@
               aria-label="AI generated parametric 3D JSON"
             ></textarea>
             <p id="ai-error-msg" class="ai-error" hidden></p>
-            <button type="button" class="primary-action" id="btn-ai-apply">Paste &amp; Apply AI JSON</button>
+            <div class="action-stack">
+              <button type="button" class="primary-action" id="btn-ai-apply">Paste &amp; Apply AI JSON</button>
+              <button type="button" id="btn-ai-copy-link">Copy Recipe Link</button>
+            </div>
           </section>
 
           <section class="panel-section analysis-section">

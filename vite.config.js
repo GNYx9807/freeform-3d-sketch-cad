@@ -31,7 +31,7 @@ function precacheSwPlugin() {
 
       const swSrc = fs.readFileSync(swPath, 'utf8');
       const patched = swSrc
-        .replace("'sketch3d-cad-v2.7.0'", `'sketch3d-cad-v2.7.0-${hash}'`)
+        .replace("'sketch3d-cad-v2.8.0'", `'sketch3d-cad-v2.8.0-${hash}'`)
         .replace('/* __PRECACHE_ASSETS__ */ []', JSON.stringify(assetFiles));
       fs.writeFileSync(swPath, patched, 'utf8');
     },

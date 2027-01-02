@@ -313,11 +313,28 @@ class SketchCADApp {
     this.mcpClient = null;
     this.ai.initMcpIfLocalhost();
 
-    // Boot session: restore from IndexedDB if present, otherwise load default template in State A
+    // Live #recipe= hash navigation support
+    window.addEventListener('hashchange', () => {
+      if (window.location.hash && window.location.hash.includes('recipe=')) {
+        this.ai.loadRecipeFromUrlHash(window.location.hash);
+      }
+    });
+
+    // Boot session: prioritize #recipe= URL hash, else restore from IndexedDB, else load default template
     this.bootSession();
   }
 
   async bootSession() {
+    if (window.location.hash && window.location.hash.includes('recipe=')) {
+      const loaded = await this.ai.loadRecipeFromUrlHash(window.location.hash);
+      if (loaded?.ok) {
+        try {
+          sessionStorage.removeItem(BOOT_FLAG_KEY);
+        } catch {}
+        return;
+      }
+    }
+
     let previousBootCrashed = false;
     try {
       previousBootCrashed = sessionStorage.getItem(BOOT_FLAG_KEY) === '1';
@@ -2672,7 +2689,8 @@ class SketchCADApp {
 
   getSerializedCadState() { return this.ai.getSerializedCadState(); }
   copyAIContextPrompt() { return this.ai.copyAIContextPrompt(); }
-  applyCleanDesignPayload(payload) { return this.ai.applyCleanDesignPayload(payload); }
+  applyCleanDesignPayload(payload, options = {}) { return this.ai.applyCleanDesignPayload(payload, options); }
+  copyRecipeShareLink(rawText = '') { return this.ai.copyRecipeShareLink(rawText); }
   toggleGhostSketches(force) { return this.ai.toggleGhostSketches(force); }
   updateSolidById(id, patch = {}) { return this.ai.updateSolidById(id, patch); }
   deleteSolidsById(ids = []) { return this.ai.deleteSolidsById(ids); }

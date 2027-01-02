@@ -514,6 +514,10 @@ export class UIController {
         errEl.hidden = false;
       }
     });
+    document.getElementById('btn-ai-copy-link')?.addEventListener('click', () => {
+      const input = document.getElementById('ai-json-input')?.value || '';
+      this.app.copyRecipeShareLink(input);
+    });
 
     // Measure Tool -> Scale-to-Measure controls
     const scaleBtn = document.getElementById('btn-measure-scale');

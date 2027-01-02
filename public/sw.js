@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sketch3d-cad-v2.7.0';
+const CACHE_NAME = 'sketch3d-cad-v2.8.0';
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 const PRECACHE_ASSETS = /* __PRECACHE_ASSETS__ */ [];
 

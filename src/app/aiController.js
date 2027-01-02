@@ -6,6 +6,7 @@ export class AIController {
   constructor(app) {
     this.app = app;
     this.mcpClient = null;
+    this.lastAppliedRecipe = null;
   }
 
   async initMcpIfLocalhost() {
@@ -58,14 +59,17 @@ export class AIController {
     return prompt;
   }
 
-  async applyCleanDesignPayload(payload) {
+  async applyCleanDesignPayload(payload, options = {}) {
     const { reconstructDesign } = await import('../ai/reconstructor.js');
     const res = reconstructDesign(payload);
     const { state } = this.app;
-    if (res.mode === 'replace') {
+    if (res.mode === 'replace' || options.forceReplace) {
       this.app.cancelTransientSessions?.(false);
       for (const s of state.solids.values()) s.geometry.dispose();
       state.solids.clear();
+      if (options.forceReplace) {
+        state.sketches.clear();
+      }
     }
     const createdIds = [];
     for (const s of res.solids) {
@@ -76,11 +80,85 @@ export class AIController {
     if (res.ghostSketches && state.sketches.size > 0) {
       state.ghostSketches = true;
     }
-    state.selectedIds = createdIds;
+    this.lastAppliedRecipe = payload;
+    state.selectedIds = createdIds.length === 1 ? createdIds : [];
     state.pushHistory();
     this.app.refreshUI();
-    this.app.ui.showToast(`Applied AI design: ${createdIds.length} clean solid(s).`);
-    return { createdIds, ghostSketches: state.ghostSketches };
+    if (options.fitView) {
+      this.app.sceneMgr.zoomToFit(createdIds, 0);
+    }
+    const partLabel = createdIds.length === 1 ? '1 part' : `${createdIds.length} parts`;
+    this.app.ui.showToast(
+      options.fromShareLink
+        ? `Loaded parametric recipe (${partLabel})`
+        : `Applied AI design: ${createdIds.length} clean solid(s).`
+    );
+    return { createdIds, ghostSketches: state.ghostSketches, recipeName: res.recipeName || null };
+  }
+
+  async loadRecipeFromUrlHash(hashStr = typeof window !== 'undefined' ? window.location.hash : '') {
+    if (!hashStr || !hashStr.includes('recipe=')) return null;
+    try {
+      const { decodeRecipeFromHash } = await import('../ai/recipeCodec.js');
+      const recipe = await decodeRecipeFromHash(hashStr);
+      const result = await this.applyCleanDesignPayload(recipe, {
+        forceReplace: true,
+        fitView: true,
+        fromShareLink: true,
+      });
+      if (typeof window !== 'undefined' && window.history?.replaceState) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+      return { ok: true, ...result };
+    } catch (err) {
+      this.app.ui.showToast(`Invalid recipe link: ${err?.message || 'Could not decode recipe.'}`, 5000);
+      return { ok: false, error: err?.message || String(err) };
+    }
+  }
+
+  async copyRecipeShareLink(rawText = '') {
+    let recipe = this.lastAppliedRecipe;
+    const trimmed = String(rawText || '').trim();
+    if (trimmed) {
+      try {
+        const cleaned = trimmed.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+        recipe = JSON.parse(cleaned);
+      } catch {
+        this.app.ui.showToast('Paste a valid recipe JSON first to copy a share link.');
+        return null;
+      }
+    }
+    if (!recipe) {
+      this.app.ui.showToast('Apply or paste a parametric recipe first.');
+      return null;
+    }
+
+    const { encodeRecipeToShareUrl } = await import('../ai/recipeCodec.js');
+    const baseUrl = typeof window !== 'undefined'
+      ? `${window.location.origin}${window.location.pathname}`
+      : undefined;
+    const encoded = await encodeRecipeToShareUrl(recipe, baseUrl);
+
+    if (encoded.tooLongForUrl) {
+      const { downloadArrayBuffer } = await import('../geometry/export.js');
+      const buf = new TextEncoder().encode(JSON.stringify(recipe, null, 2)).buffer;
+      downloadArrayBuffer(buf, 'parametric-model.recipe.json', 'application/json');
+      this.app.ui.showToast('Recipe too long for URL — downloaded .recipe.json');
+      return encoded;
+    }
+
+    try {
+      await navigator.clipboard.writeText(encoded.url);
+      this.app.ui.showToast('Copied #recipe= share link to clipboard.');
+    } catch {
+      const ta = document.getElementById('ai-json-input');
+      if (ta) {
+        ta.value = encoded.url;
+        ta.select();
+      }
+      this.app.ui.showToast('Clipboard blocked — share link placed in text box.');
+    }
+    return encoded;
   }
 
   toggleGhostSketches(force) {

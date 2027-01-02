@@ -28,6 +28,16 @@ export class IOController {
       }
       const text = await file.text();
       const data = JSON.parse(text);
+      if (data && typeof data === 'object' && (data.version === 2 || Array.isArray(data.parts))) {
+        await this.app.ai.applyCleanDesignPayload(data, {
+          forceReplace: true,
+          fitView: true,
+          fromShareLink: true,
+        });
+        this.app.scheduleAutosave();
+        await this.app.autosave?.flush?.();
+        return true;
+      }
       if (!data || typeof data !== 'object' || (!Array.isArray(data.sketches) && !Array.isArray(data.solids))) {
         this.app.ui.showToast('Invalid project file — current scene was kept unchanged.', 4000);
         return false;

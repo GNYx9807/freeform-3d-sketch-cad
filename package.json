@@ -8,6 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "node --test tests/*.test.js",
+    "cad:check": "node scripts/cad-render-check.mjs",
     "mcp": "node mcp/server.js"
   },
   "dependencies": {
