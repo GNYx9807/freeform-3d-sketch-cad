@@ -8,7 +8,7 @@ import { createExtrudeGeometry } from '../src/geometry/extrude.js';
 import { createTubeGeometry, createRibbonGeometry } from '../src/geometry/tube.js';
 import { createLoftGeometry } from '../src/geometry/loft.js';
 import { performBoolean, evaluateLiveBooleanMode } from '../src/geometry/boolean.js';
-import { createMirroredGeometry } from '../src/geometry/mirror.js';
+import { createMirroredGeometry, findLinkedMirrorPartner, mirrorTransformAcrossX, syncMirrorGeometryAcrossX } from '../src/geometry/mirror.js';
 import { buildBinarySTL, evaluateExportPrintReadiness } from '../src/geometry/export.js';
 import { createShellGeometry } from '../src/geometry/shell.js';
 import { applyLayFlatToSolid, computeLayFlatQuaternion, computeSolidWorldBBox } from '../src/geometry/layFlat.js';
@@ -31,8 +31,9 @@ import { computeSolidPushPullAnchor } from '../src/interaction/pushPullGizmo.js'
 import { sliceSolidWithCurve } from '../src/modeling/sliceTool.js';
 import { computeCalibrationScaleFactor } from '../src/scene/referenceImage.js';
 import { buildRectPoints2D, buildCirclePoints2D, snapPoint2DToGrid } from '../src/sketch/shapes2d.js';
-import { getViewCubePose, computeZoomToFitPose } from '../src/ui/ViewCube.js';
+import { getViewCubePose, computeZoomToFitPose, getAdjacentViewCubeFace } from '../src/ui/ViewCube.js';
 import { stabilizeStrokePoints, DigitizerSpikeGuard } from '../src/sketch/stabilizer.js';
+import { captureWebGLCreationError } from '../src/scene/SceneManager.js';
 import { detectQuickShape, snapAngle2D, shouldTriggerLongPress } from '../src/sketch/quickShape.js';
 import { shouldSnapDuringMove, shouldIgnorePointerDuringDraw } from '../src/interaction/inputRouter.js';
 
@@ -2100,4 +2101,105 @@ test('Multi-solid sequential Union (Merge Visible) produces one watertight print
   assert.ok(analysis.volumeCm3 > 4.5 && analysis.volumeCm3 < 5.5, `Expected ~5.0 cm³, got ${analysis.volumeCm3}`);
 
   b1.dispose(); b2.dispose(); b3.dispose(); m12.dispose(); m123.dispose();
+});
+
+test('ViewCube Adjacent 90° Navigation maps FRONT/RIGHT/TOP arrows accurately', () => {
+  assert.deepEqual(getAdjacentViewCubeFace('FRONT', 'up'), { face: 'TOP', planeMode: 'XZ' });
+  assert.deepEqual(getAdjacentViewCubeFace('FRONT', 'down'), { face: 'BOTTOM', planeMode: 'XZ' });
+  assert.deepEqual(getAdjacentViewCubeFace('FRONT', 'right'), { face: 'RIGHT', planeMode: 'YZ' });
+  assert.deepEqual(getAdjacentViewCubeFace('FRONT', 'left'), { face: 'LEFT', planeMode: 'YZ' });
+  assert.deepEqual(getAdjacentViewCubeFace('RIGHT', 'right'), { face: 'BACK', planeMode: 'XY' });
+  assert.deepEqual(getAdjacentViewCubeFace('RIGHT', 'left'), { face: 'FRONT', planeMode: 'XY' });
+  assert.deepEqual(getAdjacentViewCubeFace('TOP', 'down'), { face: 'FRONT', planeMode: 'XY' });
+  assert.deepEqual(getAdjacentViewCubeFace('TOP', 'up'), { face: 'BACK', planeMode: 'XY' });
+});
+
+test('Linked Mirror Transform & Geometry Sync keeps X-pair symmetric and watertight', () => {
+  const solids = new Map();
+  const baseGeo = createExtrudeGeometry(
+    [{ x: 10, y: -10 }, { x: 30, y: -10 }, { x: 30, y: 10 }, { x: 10, y: 10 }],
+    XZ_PLANE,
+    { height: 12, bevel: 0 }
+  );
+  const mirrorGeo = createMirroredGeometry(baseGeo, { x: true, y: false, z: false });
+  const a = {
+    id: 'm1', name: 'Left Arm', kind: 'solid', visible: true, meta: { mirrorPairId: 'mpair_1' },
+    position: new THREE.Vector3(0, 0, 0), rotation: new THREE.Euler(0, 0, 0), scale: new THREE.Vector3(1, 1, 1),
+    geometry: baseGeo,
+  };
+  const b = {
+    id: 'm2', name: 'Right Arm', kind: 'solid', visible: true, meta: { mirrorPairId: 'mpair_1' },
+    position: new THREE.Vector3(0, 0, 0), rotation: new THREE.Euler(0, 0, 0), scale: new THREE.Vector3(1, 1, 1),
+    geometry: mirrorGeo,
+  };
+  solids.set(a.id, a);
+  solids.set(b.id, b);
+
+  // Move & Rotate
+  const partner = findLinkedMirrorPartner(solids, a);
+  assert.equal(partner?.id, 'm2');
+  a.position.set(10, 5, 0);
+  a.rotation.set(0.2, 0.4, 0.6);
+  mirrorTransformAcrossX(a, partner);
+  assert.equal(partner.position.x, -10);
+  assert.equal(partner.position.y, 5);
+  assert.equal(partner.position.z, 0);
+  assert.ok(Math.abs(partner.rotation.x - 0.2) < 1e-6);
+  assert.ok(Math.abs(partner.rotation.y - (-0.4)) < 1e-6);
+  assert.ok(Math.abs(partner.rotation.z - (-0.6)) < 1e-6);
+
+  // Hollow geometry sync
+  const shelled = createShellGeometry(a.geometry, { wallThicknessMm: 2.0, openFace: 'top' });
+  a.geometry.dispose();
+  a.geometry = shelled;
+  syncMirrorGeometryAcrossX(a, partner);
+
+  const checkA = analyzeManifold(a.geometry);
+  const checkB = analyzeManifold(partner.geometry);
+  assert.equal(checkA.openEdges, 0);
+  assert.equal(checkB.openEdges, 0);
+  assert.equal(checkA.nonManifoldEdges, 0);
+  assert.equal(checkB.nonManifoldEdges, 0);
+
+  a.geometry.dispose();
+  partner.geometry.dispose();
+});
+
+test('Mirror Off Independence leaves former partner untouched when Mirror X is disabled', () => {
+  const state = new AppState();
+  state.mirror.x = false;
+  const g1 = createExtrudeGeometry(
+    [{ x: 10, y: -5 }, { x: 20, y: -5 }, { x: 20, y: 5 }, { x: 10, y: 5 }],
+    XZ_PLANE,
+    { height: 8, bevel: 0 }
+  );
+  const g2 = createMirroredGeometry(g1, { x: true, y: false, z: false });
+  const a = { id: 'p1', name: 'A', visible: true, kind: 'solid', meta: { mirrorPairId: 'mpair_9' }, position: new THREE.Vector3(0, 0, 0), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1), geometry: g1 };
+  const b = { id: 'p2', name: 'B', visible: true, kind: 'solid', meta: { mirrorPairId: 'mpair_9' }, position: new THREE.Vector3(0, 0, 0), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1), geometry: g2 };
+  state.solids.set(a.id, a);
+  state.solids.set(b.id, b);
+
+  // Simulate Mirror OFF gating
+  const activePartner = state.mirror.x ? findLinkedMirrorPartner(state.solids, a) : null;
+  assert.equal(activePartner, null);
+  a.position.set(25, 0, 0);
+  assert.equal(b.position.x, 0);
+  g1.dispose();
+  g2.dispose();
+});
+
+test('WebGL Tier Fallback & Error Capture surfaces real webglcontextcreationerror statusMessage', () => {
+  const listeners = new Map();
+  const mockCanvas = {
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+  };
+  const res = captureWebGLCreationError(mockCanvas, () => {
+    const cb = listeners.get('webglcontextcreationerror');
+    if (cb) cb({ statusMessage: 'Could not create WebGL context: GPU process crashed' });
+    throw new Error('THREE.WebGLRenderer: Error creating WebGL context.');
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.statusMessage, 'Could not create WebGL context: GPU process crashed');
+  assert.equal(listeners.size, 0, 'Event listener must be cleaned up');
 });

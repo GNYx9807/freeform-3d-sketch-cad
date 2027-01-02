@@ -9,6 +9,48 @@ const VIEW_FACE_DEFS = {
   BOTTOM: { dir: [0, -1, 0], up: [0, 0, 1],  planeMode: 'XZ' },
 };
 
+const ADJACENT_FACE_MAP = {
+  FRONT:  { up: 'TOP',   down: 'BOTTOM', right: 'RIGHT', left: 'LEFT' },
+  BACK:   { up: 'TOP',   down: 'BOTTOM', right: 'LEFT',  left: 'RIGHT' },
+  RIGHT:  { up: 'TOP',   down: 'BOTTOM', right: 'BACK',  left: 'FRONT' },
+  LEFT:   { up: 'TOP',   down: 'BOTTOM', right: 'FRONT', left: 'BACK' },
+  TOP:    { up: 'BACK',  down: 'FRONT',  right: 'RIGHT', left: 'LEFT' },
+  BOTTOM: { up: 'FRONT', down: 'BACK',   right: 'RIGHT', left: 'LEFT' },
+};
+
+/**
+ * Pure helper: returns the adjacent 90° ViewCube face & matching workplane mode
+ * when stepping `up | down | left | right` from `currentFace`.
+ */
+export function getAdjacentViewCubeFace(currentFace, direction) {
+  const key = String(currentFace || 'FRONT').toUpperCase();
+  const dir = String(direction || '').toLowerCase();
+  const table = ADJACENT_FACE_MAP[key] || ADJACENT_FACE_MAP.FRONT;
+  const nextFace = table[dir] || 'FRONT';
+  const def = VIEW_FACE_DEFS[nextFace] || VIEW_FACE_DEFS.FRONT;
+  return { face: nextFace, planeMode: def.planeMode };
+}
+
+/**
+ * Pure helper: detects which canonical ViewCube face the camera is closest to looking from.
+ */
+export function getNearestViewCubeFace(cameraPos, target = new THREE.Vector3(0, 12, 0)) {
+  if (!cameraPos) return 'FRONT';
+  const dir = new THREE.Vector3().subVectors(cameraPos, target);
+  if (dir.lengthSq() < 1e-8) return 'FRONT';
+  dir.normalize();
+  let bestFace = 'FRONT';
+  let bestDot = -Infinity;
+  for (const [face, def] of Object.entries(VIEW_FACE_DEFS)) {
+    const dot = dir.x * def.dir[0] + dir.y * def.dir[1] + dir.z * def.dir[2];
+    if (dot > bestDot) {
+      bestDot = dot;
+      bestFace = face;
+    }
+  }
+  return bestFace;
+}
+
 /**
  * Pure helper: computes perpendicular camera pose & matching workplane for any ViewCube face
  * (`FRONT`, `BACK`, `RIGHT`, `LEFT`, `TOP`, `BOTTOM`) or `'ISO'` for 3D home view.
@@ -86,14 +128,65 @@ export class ViewCubeController {
     this.root = rootEl;
     this.cb = callbacks || {};
     this.cubeEl = rootEl?.querySelector('.viewcube-cube') || null;
+    this.sceneEl = rootEl?.querySelector('.viewcube-scene') || null;
     this._mat = new THREE.Matrix4();
+    this.activeFace = 'FRONT';
+
+    this._dragPointerId = null;
+    this._dragStart = null;
+    this._dragLast = null;
+    this._didDrag = false;
 
     if (!this.root) return;
-    this.root.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+    this.root.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      if (this.sceneEl && this.sceneEl.contains(e.target)) {
+        this._dragPointerId = e.pointerId;
+        this._dragStart = { x: e.clientX, y: e.clientY };
+        this._dragLast = { x: e.clientX, y: e.clientY };
+        this._didDrag = false;
+      }
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (this._dragPointerId === null || e.pointerId !== this._dragPointerId) return;
+      const totalDist = Math.hypot(e.clientX - this._dragStart.x, e.clientY - this._dragStart.y);
+      if (totalDist >= 6) {
+        this._didDrag = true;
+      }
+      if (this._didDrag) {
+        const dx = e.clientX - this._dragLast.x;
+        const dy = e.clientY - this._dragLast.y;
+        this._dragLast = { x: e.clientX, y: e.clientY };
+        this.cb.onDragOrbit?.(dx, dy);
+      }
+    });
+
+    const endDrag = (e) => {
+      if (this._dragPointerId === null || e.pointerId !== this._dragPointerId) return;
+      this._dragPointerId = null;
+    };
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+
     this.root.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (this._didDrag) {
+        this._didDrag = false;
+        return;
+      }
+      const arrowBtn = e.target.closest('[data-vc-dir]');
+      if (arrowBtn) {
+        const curFace = this.cb.getCurrentFace?.() || this.activeFace;
+        const next = getAdjacentViewCubeFace(curFace, arrowBtn.dataset.vcDir);
+        this.activeFace = next.face;
+        this.cb.onSelectFace?.(next.face);
+        return;
+      }
       const faceBtn = e.target.closest('[data-view-face]');
       if (faceBtn) {
+        this.activeFace = faceBtn.dataset.viewFace;
         this.cb.onSelectFace?.(faceBtn.dataset.viewFace);
         return;
       }

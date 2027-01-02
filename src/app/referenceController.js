@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { computeCalibrationScaleFactor } from '../scene/referenceImage.js';
+import { createMirroredGeometry } from '../geometry/mirror.js';
+import { nextId } from '../core/state.js';
 
 /**
  * Controller for Side-View Knife Slice and Trace Photo + 2-point millimeter calibration.
@@ -98,25 +100,51 @@ export class ReferenceAndSliceController {
       return;
     }
 
+    const partner = this.app.getActiveMirrorPartner?.(target);
+    if (partner) {
+      partner.geometry.dispose();
+      state.solids.delete(partner.id);
+    }
+
     target.geometry.dispose();
     state.solids.delete(target.id);
 
     const created = [];
     if (choice === 'dropA') {
       partA.dispose();
-      const kept = this.app.createSolidRecord(`${target.name}`, 'slice', partB, {});
+      const pairId = partner ? nextId('mpair') : null;
+      const kept = this.app.createSolidRecord(`${target.name}`, 'slice', partB, pairId ? { mirrorPairId: pairId } : {});
       state.solids.set(kept.id, kept);
+      if (partner) {
+        const pGeo = createMirroredGeometry(partB, { x: true, y: false, z: false });
+        const pKept = this.app.createSolidRecord(`${partner.name}`, 'slice', pGeo, { mirrorPairId: pairId });
+        state.solids.set(pKept.id, pKept);
+      }
       created.push(kept.id);
     } else if (choice === 'dropB') {
       partB.dispose();
-      const kept = this.app.createSolidRecord(`${target.name}`, 'slice', partA, {});
+      const pairId = partner ? nextId('mpair') : null;
+      const kept = this.app.createSolidRecord(`${target.name}`, 'slice', partA, pairId ? { mirrorPairId: pairId } : {});
       state.solids.set(kept.id, kept);
+      if (partner) {
+        const pGeo = createMirroredGeometry(partA, { x: true, y: false, z: false });
+        const pKept = this.app.createSolidRecord(`${partner.name}`, 'slice', pGeo, { mirrorPairId: pairId });
+        state.solids.set(pKept.id, pKept);
+      }
       created.push(kept.id);
     } else {
-      const a = this.app.createSolidRecord(`${target.name} A`, 'slice', partA, {});
-      const b = this.app.createSolidRecord(`${target.name} B`, 'slice', partB, {});
+      const pairA = partner ? nextId('mpair') : null;
+      const pairB = partner ? nextId('mpair') : null;
+      const a = this.app.createSolidRecord(`${target.name} A`, 'slice', partA, pairA ? { mirrorPairId: pairA } : {});
+      const b = this.app.createSolidRecord(`${target.name} B`, 'slice', partB, pairB ? { mirrorPairId: pairB } : {});
       state.solids.set(a.id, a);
       state.solids.set(b.id, b);
+      if (partner) {
+        const pA = this.app.createSolidRecord(`${partner.name} A`, 'slice', createMirroredGeometry(partA, { x: true, y: false, z: false }), { mirrorPairId: pairA });
+        const pB = this.app.createSolidRecord(`${partner.name} B`, 'slice', createMirroredGeometry(partB, { x: true, y: false, z: false }), { mirrorPairId: pairB });
+        state.solids.set(pA.id, pA);
+        state.solids.set(pB.id, pB);
+      }
       created.push(a.id, b.id);
     }
 

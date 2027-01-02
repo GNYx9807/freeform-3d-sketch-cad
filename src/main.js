@@ -6,7 +6,7 @@ import { createExtrudeGeometry } from './geometry/extrude.js';
 import { createTubeGeometry, createRibbonGeometry } from './geometry/tube.js';
 import { createLoftGeometry } from './geometry/loft.js';
 import { performBoolean, evaluateLiveBooleanMode } from './geometry/boolean.js';
-import { createMirroredGeometry, getActiveMirrorCombos } from './geometry/mirror.js';
+import { createMirroredGeometry, getActiveMirrorCombos, findLinkedMirrorPartner, mirrorTransformAcrossX, syncMirrorGeometryAcrossX } from './geometry/mirror.js';
 import { analyzeManifold, plane2DTo3D } from './geometry/manifold.js';
 import { computeSceneSolidMetrics } from './geometry/metricsCache.js';
 import { createShellGeometry } from './geometry/shell.js';
@@ -18,7 +18,7 @@ import { getSketchWorldPoints, tryAutoChainSketch } from './sketch/chain.js';
 import { AutosaveManager, requestPersistentStorage } from './storage/autosave.js';
 import { FloatingNumpad } from './ui/floatingNumpad.js';
 import { LongPressMenu } from './ui/LongPressMenu.js';
-import { SceneManager } from './scene/SceneManager.js';
+import { SceneManager, createWebGLRendererWithDiagnostics } from './scene/SceneManager.js';
 import { InputRouter } from './interaction/inputRouter.js';
 import { loadTemplateData } from './scene/templates.js';
 import { UIController } from './ui/UIController.js';
@@ -28,12 +28,18 @@ import { ReferenceAndSliceController } from './app/referenceController.js';
 
 const BOOT_FLAG_KEY = 'sketch3d_booting';
 
-function showFatalRecoveryOverlay(title, detail) {
+function showFatalRecoveryOverlay(title, detail, techDetail = '') {
   const overlay = document.getElementById('fatal-recovery-overlay');
   const titleEl = document.getElementById('fatal-title');
   const detailEl = document.getElementById('fatal-detail');
+  const techEl = document.getElementById('fatal-tech-detail');
   if (titleEl && title) titleEl.textContent = title;
   if (detailEl) detailEl.textContent = String(detail || 'Unknown error');
+  if (techEl) {
+    const clean = String(techDetail || '').trim();
+    techEl.textContent = clean ? `Details: ${clean}` : '';
+    techEl.hidden = !clean;
+  }
   if (overlay) overlay.hidden = false;
 }
 
@@ -71,7 +77,7 @@ async function clearAllPersistence() {
 }
 
 class SketchCADApp {
-  constructor() {
+  constructor(prebuiltWebGL = null) {
     this.state = new AppState();
     this.nextColorIndex = 0;
     this.liveBoolSession = null;
@@ -109,7 +115,7 @@ class SketchCADApp {
         this.sceneMgr.requestRender();
         this.ui.showToast('3D graphics context restored.');
       },
-    });
+    }, prebuiltWebGL);
 
     const liveCanvas = this.sceneMgr.canvas;
     this.inputRouter = new InputRouter(liveCanvas, this.sceneMgr.camera, this.sceneMgr.controls, this.sceneMgr.workplane, {
@@ -990,6 +996,41 @@ class SketchCADApp {
         host.rotation.set(0, 0, 0);
         host.scale.set(1, 1, 1);
 
+        // Full-Operation Mirror Sync for negative Push/Pull CSG cut
+        const hostPartner = this.getActiveMirrorPartner(host);
+        if (hostPartner && hostPartner.visible) {
+          const mirrorCutter = createMirroredGeometry(
+            createExtrudeGeometry(solid.meta.points2D, plane, { height: h, bevel: 0 }),
+            { x: true, y: false, z: false }
+          );
+          try {
+            const matHP = new THREE.Matrix4().compose(
+              hostPartner.position,
+              new THREE.Quaternion().setFromEuler(hostPartner.rotation),
+              hostPartner.scale
+            );
+            const partnerRes = performBoolean(hostPartner.geometry, matHP, mirrorCutter, null, 'subtract');
+            const pCheck = analyzeManifold(partnerRes);
+            if (pCheck.openEdges === 0 && pCheck.nonManifoldEdges === 0) {
+              hostPartner.geometry.dispose();
+              hostPartner.geometry = partnerRes;
+              hostPartner.position.set(0, 0, 0);
+              hostPartner.rotation.set(0, 0, 0);
+              hostPartner.scale.set(1, 1, 1);
+            } else {
+              partnerRes.dispose();
+            }
+          } finally {
+            mirrorCutter.dispose();
+          }
+        }
+
+        const solidPartner = this.getActiveMirrorPartner(solid);
+        if (solidPartner) {
+          solidPartner.geometry.dispose();
+          this.state.solids.delete(solidPartner.id);
+        }
+
         solid.geometry.dispose();
         this.state.solids.delete(solid.id);
         this.state.selectedIds = [host.id];
@@ -1007,6 +1048,11 @@ class SketchCADApp {
       solid.geometry.dispose();
       solid.geometry = geo;
       solid.meta.height = h;
+      const partner = this.getActiveMirrorPartner(solid);
+      if (partner) {
+        syncMirrorGeometryAcrossX(solid, partner);
+        partner.meta = { ...partner.meta, height: h };
+      }
       this.state.pushHistory();
       this.refreshUI();
       this.ui.showToast(`Thickness updated: ${h} mm`);
@@ -1035,6 +1081,11 @@ class SketchCADApp {
       solid.meta.width = w;
       solid.meta.thickness = t;
       solid.meta.profile = profile;
+      const partner = this.getActiveMirrorPartner(solid);
+      if (partner) {
+        syncMirrorGeometryAcrossX(solid, partner);
+        partner.meta = { ...partner.meta, width: w, thickness: t, profile };
+      }
       this.state.pushHistory();
       this.refreshUI();
       this.ui.showToast(`Ribbon updated: ${w} × ${t} mm`);
@@ -1103,6 +1154,11 @@ class SketchCADApp {
     this.refreshUI();
   }
 
+  getActiveMirrorPartner(solid) {
+    if (!this.state.mirror?.x || !solid) return null;
+    return findLinkedMirrorPartner(this.state.solids, solid);
+  }
+
   addSolidWithMirror(name, kind, geometry, meta = {}) {
     const combos = getActiveMirrorCombos(this.state.mirror);
 
@@ -1123,13 +1179,18 @@ class SketchCADApp {
       return solid;
     }
 
-    const primary = this.createSolidRecord(name, kind, geometry, meta);
+    const linkXPair = Boolean(this.state.mirror.x && !this.state.mirror.merge && combos.some((c) => c.x && !c.y && !c.z));
+    const pairId = linkXPair ? nextId('mpair') : null;
+    const primaryMeta = pairId ? { ...meta, mirrorPairId: pairId } : meta;
+
+    const primary = this.createSolidRecord(name, kind, geometry, primaryMeta);
     this.state.solids.set(primary.id, primary);
 
     for (const c of combos) {
       const mirrorGeo = createMirroredGeometry(geometry, c);
       const axisLabel = [c.x ? 'X' : '', c.y ? 'Y' : '', c.z ? 'Z' : ''].join('');
-      const copy = this.createSolidRecord(`${name} [M:${axisLabel}]`, kind, mirrorGeo, meta);
+      const copyMeta = pairId && c.x && !c.y && !c.z ? { ...meta, mirrorPairId: pairId } : { ...meta };
+      const copy = this.createSolidRecord(`${name} [M:${axisLabel}]`, kind, mirrorGeo, copyMeta);
       this.state.solids.set(copy.id, copy);
     }
     return primary;
@@ -1270,6 +1331,31 @@ class SketchCADApp {
       this.state.solids.delete(a.id);
       this.state.solids.delete(b.id);
 
+      // Symmetrically mirror subtract cut onto host's linked mirror partner if active
+      const aPartner = this.getActiveMirrorPartner(a);
+      if (operation === 'subtract' && aPartner && aPartner.id !== b.id && aPartner.visible) {
+        const bWorld = b.geometry.clone();
+        bWorld.applyMatrix4(matB);
+        const mirrorCutter = createMirroredGeometry(bWorld, { x: true, y: false, z: false });
+        bWorld.dispose();
+        try {
+          const matAP = new THREE.Matrix4().compose(aPartner.position, new THREE.Quaternion().setFromEuler(aPartner.rotation), aPartner.scale);
+          const pRes = performBoolean(aPartner.geometry, matAP, mirrorCutter, null, 'subtract');
+          const pCheck = analyzeManifold(pRes);
+          if (pCheck.openEdges === 0 && pCheck.nonManifoldEdges === 0) {
+            aPartner.geometry.dispose();
+            aPartner.geometry = pRes;
+            aPartner.position.set(0, 0, 0);
+            aPartner.rotation.set(0, 0, 0);
+            aPartner.scale.set(1, 1, 1);
+          } else {
+            pRes.dispose();
+          }
+        } finally {
+          mirrorCutter.dispose();
+        }
+      }
+
       const out = this.createSolidRecord(
         `${operation === 'union' ? 'Union' : 'Cut'} ${this.state.solids.size + 1}`,
         'boolean',
@@ -1345,6 +1431,32 @@ class SketchCADApp {
 
   duplicateSolid(solid, offsetX = 10) {
     if (!solid) return null;
+    const partner = this.getActiveMirrorPartner(solid);
+    if (partner) {
+      const pairId = nextId('mpair');
+      const copy = this.createSolidRecord(`${solid.name} Copy`, solid.kind, solid.geometry.clone(), {
+        ...structuredClone(solid.meta || {}),
+        mirrorPairId: pairId,
+      });
+      copy.position.copy(solid.position).add(new THREE.Vector3(offsetX, 0, 0));
+      copy.rotation.copy(solid.rotation);
+      copy.scale.copy(solid.scale);
+
+      const pCopy = this.createSolidRecord(`${partner.name} Copy`, partner.kind, partner.geometry.clone(), {
+        ...structuredClone(partner.meta || {}),
+        mirrorPairId: pairId,
+      });
+      mirrorTransformAcrossX(copy, pCopy);
+
+      this.state.solids.set(copy.id, copy);
+      this.state.solids.set(pCopy.id, pCopy);
+      this.state.selectedIds = [copy.id];
+      this.state.pushHistory();
+      this.refreshUI();
+      this.ui.showToast(`Copied mirror pair (+${offsetX} mm / -${offsetX} mm X).`);
+      return copy;
+    }
+
     const copy = this.createSolidRecord(`${solid.name} Copy`, solid.kind, solid.geometry.clone(), structuredClone(solid.meta || {}));
     copy.position.copy(solid.position).add(new THREE.Vector3(offsetX, 0, 0));
     copy.rotation.copy(solid.rotation);
@@ -1468,6 +1580,12 @@ class SketchCADApp {
       solid.geometry = geo;
       solid.kind = 'shell';
       solid.meta = { ...solid.meta, wallThicknessMm, openFace };
+      const partner = this.getActiveMirrorPartner(solid);
+      if (partner) {
+        syncMirrorGeometryAcrossX(solid, partner);
+        partner.kind = 'shell';
+        partner.meta = { ...partner.meta, wallThicknessMm, openFace };
+      }
       this.state.pushHistory();
       this.refreshUI();
       this.ui.showToast(`Hollowed solid (${wallThicknessMm} mm wall, open: ${openFace}).`);
@@ -1635,6 +1753,31 @@ class SketchCADApp {
       target.rotation.set(0, 0, 0);
       target.scale.set(1, 1, 1);
 
+      // Symmetrically subtract fastener on linked mirror partner if active
+      const targetPartner = this.getActiveMirrorPartner(target);
+      if (targetPartner && targetPartner.id !== cutter.id && targetPartner.visible) {
+        const cutterWorld = cutter.geometry.clone();
+        cutterWorld.applyMatrix4(matB);
+        const mirrorCutter = createMirroredGeometry(cutterWorld, { x: true, y: false, z: false });
+        cutterWorld.dispose();
+        try {
+          const matTP = new THREE.Matrix4().compose(targetPartner.position, new THREE.Quaternion().setFromEuler(targetPartner.rotation), targetPartner.scale);
+          const pRes = performBoolean(targetPartner.geometry, matTP, mirrorCutter, null, 'subtract');
+          const pCheck = analyzeManifold(pRes);
+          if (pCheck.openEdges === 0 && pCheck.nonManifoldEdges === 0) {
+            targetPartner.geometry.dispose();
+            targetPartner.geometry = pRes;
+            targetPartner.position.set(0, 0, 0);
+            targetPartner.rotation.set(0, 0, 0);
+            targetPartner.scale.set(1, 1, 1);
+          } else {
+            pRes.dispose();
+          }
+        } finally {
+          mirrorCutter.dispose();
+        }
+      }
+
       cutter.geometry.dispose();
       this.state.solids.delete(cutter.id);
       this.state.selectedIds = [target.id];
@@ -1800,6 +1943,8 @@ class SketchCADApp {
     const solid = this.state.solids.get(id);
     if (!solid) return;
     solid.scale[axis] = Math.max(0.05, value);
+    const partner = this.getActiveMirrorPartner(solid);
+    if (partner) mirrorTransformAcrossX(solid, partner);
     this.state.pushHistory();
     this.refreshUI();
   }
@@ -1828,6 +1973,8 @@ class SketchCADApp {
     if (!solid) return null;
     const bb = resizeSolidAnchored(solid, axis, targetMm, { anchor, aspectLock });
     if (bb) {
+      const partner = this.getActiveMirrorPartner(solid);
+      if (partner) syncMirrorGeometryAcrossX(solid, partner);
       this.state.pushHistory();
       this.refreshUI();
       this.ui.showToast(`Resized ${axis.toUpperCase()} to ${targetMm} mm (${anchor}).`);
@@ -1850,6 +1997,8 @@ class SketchCADApp {
     const solid = this.state.solids.get(solidId);
     const res = scaleSolidToMeasuredDistance(solid, mt.pointA, mt.pointB, targetMm, mode);
     if (res) {
+      const partner = this.getActiveMirrorPartner(solid);
+      if (partner) syncMirrorGeometryAcrossX(solid, partner);
       mt.clear();
       this.state.selectedIds = [solid.id];
       this.state.pushHistory();
@@ -1861,15 +2010,42 @@ class SketchCADApp {
 
   duplicateSelected() {
     const created = [];
+    const handledPairs = new Set();
     for (const id of this.state.selectedIds) {
       if (this.state.solids.has(id)) {
         const s = this.state.solids.get(id);
-        const copy = this.createSolidRecord(`${s.name} Copy`, s.kind, s.geometry.clone(), { ...s.meta });
-        copy.position.copy(s.position).add(new THREE.Vector3(16, 0, 16));
-        copy.rotation.copy(s.rotation);
-        copy.scale.copy(s.scale);
-        this.state.solids.set(copy.id, copy);
-        created.push(copy.id);
+        const existingPair = s.meta?.mirrorPairId;
+        if (existingPair && handledPairs.has(existingPair)) continue;
+
+        const partner = this.getActiveMirrorPartner(s);
+        if (partner) {
+          handledPairs.add(existingPair);
+          const newPairId = nextId('mpair');
+          const copy = this.createSolidRecord(`${s.name} Copy`, s.kind, s.geometry.clone(), {
+            ...structuredClone(s.meta || {}),
+            mirrorPairId: newPairId,
+          });
+          copy.position.copy(s.position).add(new THREE.Vector3(16, 0, 16));
+          copy.rotation.copy(s.rotation);
+          copy.scale.copy(s.scale);
+
+          const pCopy = this.createSolidRecord(`${partner.name} Copy`, partner.kind, partner.geometry.clone(), {
+            ...structuredClone(partner.meta || {}),
+            mirrorPairId: newPairId,
+          });
+          mirrorTransformAcrossX(copy, pCopy);
+
+          this.state.solids.set(copy.id, copy);
+          this.state.solids.set(pCopy.id, pCopy);
+          created.push(copy.id);
+        } else {
+          const copy = this.createSolidRecord(`${s.name} Copy`, s.kind, s.geometry.clone(), { ...s.meta });
+          copy.position.copy(s.position).add(new THREE.Vector3(16, 0, 16));
+          copy.rotation.copy(s.rotation);
+          copy.scale.copy(s.scale);
+          this.state.solids.set(copy.id, copy);
+          created.push(copy.id);
+        }
       } else if (this.state.sketches.has(id)) {
         const sk = this.state.sketches.get(id);
         const copy = {
@@ -1898,7 +2074,15 @@ class SketchCADApp {
 
   deleteSelected() {
     let count = 0;
-    for (const id of this.state.selectedIds) {
+    const toDelete = new Set(this.state.selectedIds);
+    for (const id of [...toDelete]) {
+      const solid = this.state.solids.get(id);
+      if (solid) {
+        const partner = this.getActiveMirrorPartner(solid);
+        if (partner) toDelete.add(partner.id);
+      }
+    }
+    for (const id of toDelete) {
       if (this.state.sketches.delete(id)) count++;
       if (this.state.solids.has(id)) {
         this.state.solids.get(id).geometry.dispose();
@@ -1922,6 +2106,18 @@ class SketchCADApp {
     solid.position.copy(mesh.position);
     solid.rotation.copy(mesh.rotation);
     solid.scale.copy(mesh.scale);
+
+    const partner = this.getActiveMirrorPartner(solid);
+    if (partner) {
+      mirrorTransformAcrossX(solid, partner);
+      const partnerMesh = this.sceneMgr.solidMeshes.get(partner.id);
+      if (partnerMesh) {
+        partnerMesh.position.copy(partner.position);
+        partnerMesh.rotation.copy(partner.rotation);
+        partnerMesh.scale.copy(partner.scale);
+      }
+      this.sceneMgr.requestRender();
+    }
     this.updateMetrics();
   }
 
@@ -2097,7 +2293,9 @@ async function bootstrap() {
     return;
   }
   try {
-    window.sketchCAD = new SketchCADApp();
+    const canvas = document.getElementById('viewport');
+    const prebuiltWebGL = await createWebGLRendererWithDiagnostics(canvas, { retryDelayMs: 250 });
+    window.sketchCAD = new SketchCADApp(prebuiltWebGL);
   } catch (err) {
     const msg = err?.message || String(err);
     const isWebGL = /webgl/i.test(msg);
@@ -2105,7 +2303,8 @@ async function bootstrap() {
       isWebGL ? 'WebGL 3D Context Unavailable' : 'Startup Error',
       isWebGL
         ? 'Your browser could not allocate a WebGL 3D context (often caused by too many open 3D tabs or a recent GPU reset). Close extra tabs and restart your browser — your drawing is safely saved.'
-        : err?.stack || msg
+        : err?.stack || msg,
+      err?.technicalDetail || (isWebGL ? msg : '')
     );
   }
 }

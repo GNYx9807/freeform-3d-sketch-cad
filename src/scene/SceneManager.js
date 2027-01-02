@@ -10,45 +10,145 @@ import { LiveDimensionOverlay } from '../interaction/liveDimension.js';
 import { SketchSnapManager } from '../interaction/sketchSnap.js';
 import { SketchReticle } from '../interaction/sketchReticle.js';
 import { ReferenceImageManager } from './referenceImage.js';
-import { ViewCubeController, getViewCubePose, computeZoomToFitPose } from '../ui/ViewCube.js';
+import { ViewCubeController, getViewCubePose, computeZoomToFitPose, getNearestViewCubeFace } from '../ui/ViewCube.js';
 import { getSketchWorldPoints } from '../sketch/chain.js';
 
-function createResilientWebGLRenderer(canvas) {
-  try {
-    const renderer = new THREE.WebGLRenderer({
-      canvas,
-      antialias: true,
-      powerPreference: 'default',
-      preserveDrawingBuffer: false,
-    });
-    return { renderer, canvas };
-  } catch (primaryErr) {
-    try {
-      // Retry lightweight profile on a freshly created <canvas> so tainted context state never blocks recovery
-      let freshCanvas = canvas;
-      if (canvas && canvas.parentNode && typeof canvas.cloneNode === 'function') {
-        freshCanvas = canvas.cloneNode(false);
-        canvas.parentNode.replaceChild(freshCanvas, canvas);
-      }
-      const renderer = new THREE.WebGLRenderer({
-        canvas: freshCanvas,
-        antialias: false,
-        failIfMajorPerformanceCaveat: false,
-        preserveDrawingBuffer: false,
-      });
-      return { renderer, canvas: freshCanvas };
-    } catch {
-      const err = new Error(
-        'Your browser could not allocate a WebGL 3D context (often caused by too many open 3D tabs or a recent GPU reset). Close extra tabs and restart your browser — your drawing is safely saved.'
-      );
-      err.cause = primaryErr;
-      throw err;
+/**
+ * Helper that listens for `webglcontextcreationerror` on `canvas` while invoking `tryCreateFn`.
+ * Captures real browser statusMessage diagnostics even when the WebGL library throws a generic error.
+ */
+export function captureWebGLCreationError(canvas, tryCreateFn) {
+  let statusMessage = '';
+  const onCreationError = (ev) => {
+    if (ev && typeof ev.statusMessage === 'string' && ev.statusMessage.trim()) {
+      statusMessage = ev.statusMessage.trim();
     }
+  };
+  canvas?.addEventListener?.('webglcontextcreationerror', onCreationError, false);
+  try {
+    const result = tryCreateFn(canvas);
+    return { ok: true, result, statusMessage };
+  } catch (error) {
+    return { ok: false, error, statusMessage: statusMessage || error?.message || '' };
+  } finally {
+    canvas?.removeEventListener?.('webglcontextcreationerror', onCreationError, false);
   }
 }
 
+function replaceWithFreshCanvas(canvas) {
+  if (canvas && canvas.parentNode && typeof canvas.cloneNode === 'function') {
+    const fresh = canvas.cloneNode(false);
+    canvas.parentNode.replaceChild(fresh, canvas);
+    return fresh;
+  }
+  return canvas;
+}
+
+/**
+ * 3-tier resilient WebGL renderer factory with real `webglcontextcreationerror` diagnostics:
+ * - Tier 1 (Standard): antialias: true
+ * - Tier 2 (Lightweight, fresh <canvas>): antialias: false, failIfMajorPerformanceCaveat: false
+ * - Tier 3 (Ultra-Lightweight after 250 ms delay, fresh <canvas>): alpha: false, stencil: false, pixelRatio: 1
+ */
+export async function createWebGLRendererWithDiagnostics(canvas, options = {}) {
+  const retryDelayMs = options.retryDelayMs ?? 250;
+  const creationErrors = [];
+  const makeRenderer = options.makeRenderer || ((opts) => new THREE.WebGLRenderer(opts));
+
+  // Tier 1: Standard
+  const t1 = captureWebGLCreationError(canvas, (c) =>
+    makeRenderer({
+      canvas: c,
+      antialias: true,
+      powerPreference: 'default',
+      preserveDrawingBuffer: false,
+    })
+  );
+  if (t1.ok) {
+    return { renderer: t1.result, canvas, tier: 1, ultraLight: false, creationErrors };
+  }
+  if (t1.statusMessage) creationErrors.push(`Tier 1: ${t1.statusMessage}`);
+
+  // Tier 2: Lightweight on fresh <canvas>
+  const c2 = replaceWithFreshCanvas(canvas);
+  const t2 = captureWebGLCreationError(c2, (c) =>
+    makeRenderer({
+      canvas: c,
+      antialias: false,
+      powerPreference: 'default',
+      failIfMajorPerformanceCaveat: false,
+      preserveDrawingBuffer: false,
+    })
+  );
+  if (t2.ok) {
+    return { renderer: t2.result, canvas: c2, tier: 2, ultraLight: false, creationErrors };
+  }
+  if (t2.statusMessage) creationErrors.push(`Tier 2: ${t2.statusMessage}`);
+
+  // Tier 3: Ultra-Lightweight after short GPU recovery delay on fresh <canvas>
+  if (retryDelayMs > 0) {
+    await new Promise((r) => setTimeout(r, retryDelayMs));
+  }
+  const c3 = replaceWithFreshCanvas(c2);
+  const t3 = captureWebGLCreationError(c3, (c) =>
+    makeRenderer({
+      canvas: c,
+      antialias: false,
+      alpha: false,
+      stencil: false,
+      powerPreference: 'default',
+      failIfMajorPerformanceCaveat: false,
+      preserveDrawingBuffer: false,
+    })
+  );
+  if (t3.ok) {
+    return { renderer: t3.result, canvas: c3, tier: 3, ultraLight: true, creationErrors };
+  }
+  if (t3.statusMessage) creationErrors.push(`Tier 3: ${t3.statusMessage}`);
+
+  const err = new Error(
+    'Your browser could not allocate a WebGL 3D context (often caused by too many open 3D tabs or a recent GPU reset). Close extra tabs and restart your browser — your drawing is safely saved.'
+  );
+  err.technicalDetail = creationErrors.join(' | ') || t3.error?.message || 'Unknown WebGL initialization error';
+  err.creationErrors = creationErrors;
+  throw err;
+}
+
+function createResilientWebGLRendererSync(canvas) {
+  const creationErrors = [];
+  const t1 = captureWebGLCreationError(canvas, (c) =>
+    new THREE.WebGLRenderer({
+      canvas: c,
+      antialias: true,
+      powerPreference: 'default',
+      preserveDrawingBuffer: false,
+    })
+  );
+  if (t1.ok) return { renderer: t1.result, canvas, tier: 1, ultraLight: false, creationErrors };
+  if (t1.statusMessage) creationErrors.push(`Tier 1: ${t1.statusMessage}`);
+
+  const c2 = replaceWithFreshCanvas(canvas);
+  const t2 = captureWebGLCreationError(c2, (c) =>
+    new THREE.WebGLRenderer({
+      canvas: c,
+      antialias: false,
+      powerPreference: 'default',
+      failIfMajorPerformanceCaveat: false,
+      preserveDrawingBuffer: false,
+    })
+  );
+  if (t2.ok) return { renderer: t2.result, canvas: c2, tier: 2, ultraLight: false, creationErrors };
+  if (t2.statusMessage) creationErrors.push(`Tier 2: ${t2.statusMessage}`);
+
+  const err = new Error(
+    'Your browser could not allocate a WebGL 3D context (often caused by too many open 3D tabs or a recent GPU reset). Close extra tabs and restart your browser — your drawing is safely saved.'
+  );
+  err.technicalDetail = creationErrors.join(' | ') || t2.error?.message || 'Unknown WebGL initialization error';
+  throw err;
+}
+
 export class SceneManager {
-  constructor(canvas, callbacks) {
+  constructor(canvas, callbacks, prebuiltWebGL = null) {
     this.canvas = canvas;
     this.cb = callbacks;
 
@@ -58,13 +158,19 @@ export class SceneManager {
     this.camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.5, 5000);
     this.camera.position.set(115, 95, 130);
 
-    const webgl = createResilientWebGLRenderer(canvas);
+    const webgl = prebuiltWebGL || createResilientWebGLRendererSync(canvas);
     this.renderer = webgl.renderer;
     this.canvas = webgl.canvas;
+    this.webglTier = webgl.tier || 1;
     canvas = this.canvas;
-    const isCoarse = Boolean(window.matchMedia?.('(pointer: coarse)').matches);
-    const maxPixelRatio = isCoarse ? 1.5 : 2;
-    this.renderer.setPixelRatio(Math.max(1, Math.min(window.devicePixelRatio || 1, maxPixelRatio)));
+    if (webgl.ultraLight) {
+      this.renderer.shadowMap.enabled = false;
+      this.renderer.setPixelRatio(1);
+    } else {
+      const isCoarse = Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+      const maxPixelRatio = isCoarse ? 1.5 : 2;
+      this.renderer.setPixelRatio(Math.max(1, Math.min(window.devicePixelRatio || 1, maxPixelRatio)));
+    }
     this.renderer.setSize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight, false);
 
     // Cleanly dispose GPU resources on reload/close WITHOUT artificial forceContextLoss()
@@ -177,6 +283,8 @@ export class SceneManager {
     this.viewCube = new ViewCubeController(document.getElementById('viewcube-widget'), {
       onSelectFace: (face) => this.cb.onViewCubeFace?.(face),
       onFitView: () => this.cb.onViewCubeFit?.(),
+      getCurrentFace: () => this.viewCube?.activeFace || getNearestViewCubeFace(this.camera.position, this.controls.target),
+      onDragOrbit: (dx, dy) => this.orbitCameraByDelta(dx, dy),
     });
     this.slicePreviewGroup = new THREE.Group();
     this.slicePreviewGroup.name = 'SlicePreviewGroup';
@@ -294,6 +402,25 @@ export class SceneManager {
   }
 
   /**
+   * Smoothly orbits the 3D camera around controls.target when dragging directly on the ViewCube.
+   */
+  orbitCameraByDelta(dxPx, dyPx) {
+    if (this.cameraAnim) this.cameraAnim = null;
+    if (this.viewCube) this.viewCube.activeFace = null;
+    this.camera.up.set(0, 1, 0);
+    const offset = new THREE.Vector3().subVectors(this.camera.position, this.controls.target);
+    const spherical = new THREE.Spherical().setFromVector3(offset);
+    spherical.theta -= dxPx * 0.012;
+    spherical.phi = Math.max(0.08, Math.min(Math.PI - 0.08, spherical.phi - dyPx * 0.012));
+    offset.setFromSpherical(spherical);
+    this.camera.position.copy(this.controls.target).add(offset);
+    this.camera.lookAt(this.controls.target);
+    this.controls.update();
+    this.viewCube?.syncFromCamera(this.camera);
+    this.requestRender();
+  }
+
+  /**
    * Smoothly animates the camera to a ViewCube face (FRONT/BACK/RIGHT/LEFT/TOP/BOTTOM)
    * or 3D Isometric Home ('ISO').
    */
@@ -301,6 +428,9 @@ export class SceneManager {
     const curDist = this.camera.position.distanceTo(this.controls.target);
     const targetDist = Math.max(85, Math.min(320, curDist || 160));
     const pose = getViewCubePose(face, this.controls.target, targetDist);
+    if (this.viewCube) {
+      this.viewCube.activeFace = face === 'ISO' ? null : String(face).toUpperCase();
+    }
 
     if (durationMs <= 0) {
       this.cameraAnim = null;

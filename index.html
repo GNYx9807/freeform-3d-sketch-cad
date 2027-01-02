@@ -67,6 +67,7 @@
           <button type="button" class="pill-btn axis-x" id="btn-quick-mirror-x" aria-pressed="false" title="Live Mirror X symmetry">Mirror X</button>
           <button type="button" class="pill-btn" id="btn-quick-snap" aria-pressed="true" title="Toggle Magnetic Feature-Edge & Grid Snap">Snap</button>
           <span id="surface-lock-badge" class="surface-badge" hidden>Surface</span>
+          <span id="mirror-sync-badge" class="surface-badge" hidden>Mirror Sync Active</span>
         </div>
 
         <div class="topbar-group actions-group" role="group" aria-label="Menus">
@@ -210,17 +211,23 @@
           <span id="hud-plane">Plane: XZ</span>
         </div>
 
-        <!-- Zero-WebGL CSS 3D Interactive ViewCube + One-Tap 3D Home -->
+        <!-- Zero-WebGL CSS 3D Interactive ViewCube + 90° Adjacent Face Arrows + 3D / Fit -->
         <div id="viewcube-widget" class="viewcube-widget" aria-label="3D ViewCube orientation control">
-          <div class="viewcube-scene">
-            <div class="viewcube-cube">
-              <button type="button" class="vc-face vc-front" data-view-face="FRONT" title="Flat Front View (XY)">FRONT</button>
-              <button type="button" class="vc-face vc-back" data-view-face="BACK" title="Flat Back View (XY)">BACK</button>
-              <button type="button" class="vc-face vc-right" data-view-face="RIGHT" title="Flat Right View (YZ)">RIGHT</button>
-              <button type="button" class="vc-face vc-left" data-view-face="LEFT" title="Flat Left View (YZ)">LEFT</button>
-              <button type="button" class="vc-face vc-top" data-view-face="TOP" title="Flat Top View (XZ)">TOP</button>
-              <button type="button" class="vc-face vc-bottom" data-view-face="BOTTOM" title="Flat Bottom View (XZ)">BOTTOM</button>
+          <div class="viewcube-nav-grid">
+            <button type="button" class="vc-arrow-btn vc-arrow-up" data-vc-dir="up" aria-label="Rotate Up" title="Rotate Up 90°">▲</button>
+            <button type="button" class="vc-arrow-btn vc-arrow-left" data-vc-dir="left" aria-label="Rotate Left" title="Rotate Left 90°">◀</button>
+            <div class="viewcube-scene" title="Tap a face for flat 90° view, or drag to orbit 3D">
+              <div class="viewcube-cube">
+                <button type="button" class="vc-face vc-front" data-view-face="FRONT" title="Flat Front View (XY)">FRONT</button>
+                <button type="button" class="vc-face vc-back" data-view-face="BACK" title="Flat Back View (XY)">BACK</button>
+                <button type="button" class="vc-face vc-right" data-view-face="RIGHT" title="Flat Right View (YZ)">RIGHT</button>
+                <button type="button" class="vc-face vc-left" data-view-face="LEFT" title="Flat Left View (YZ)">LEFT</button>
+                <button type="button" class="vc-face vc-top" data-view-face="TOP" title="Flat Top View (XZ)">TOP</button>
+                <button type="button" class="vc-face vc-bottom" data-view-face="BOTTOM" title="Flat Bottom View (XZ)">BOTTOM</button>
+              </div>
             </div>
+            <button type="button" class="vc-arrow-btn vc-arrow-right" data-vc-dir="right" aria-label="Rotate Right" title="Rotate Right 90°">▶</button>
+            <button type="button" class="vc-arrow-btn vc-arrow-down" data-vc-dir="down" aria-label="Rotate Down" title="Rotate Down 90°">▼</button>
           </div>
           <div class="vc-btn-row">
             <button type="button" id="btn-viewcube-3d" class="vc-home-btn" title="Return to 3D Isometric View">3D</button>
@@ -526,6 +533,7 @@
         <h1 id="fatal-title">WebGL Context Lost</h1>
         <p id="fatal-desc">An unexpected error or WebGL context loss interrupted rendering. Your latest drawing is saved locally.</p>
         <pre id="fatal-detail"></pre>
+        <p id="fatal-tech-detail" class="fatal-tech-detail" hidden></p>
         <button type="button" id="btn-fatal-keep-reload">Reload (Keep Drawing)</button>
         <button type="button" id="btn-fatal-reset" class="secondary-reset">Reset Session &amp; Reload</button>
       </div>

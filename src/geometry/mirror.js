@@ -95,3 +95,41 @@ export function combineGeometriesSimple(geometries) {
   ensureOutwardNormals(welded);
   return welded;
 }
+
+/**
+ * Mirrors a solid's world transform across the X=0 plane onto its linked partner.
+ */
+export function mirrorTransformAcrossX(sourceSolid, targetSolid) {
+  if (!sourceSolid || !targetSolid) return;
+  targetSolid.position.set(-sourceSolid.position.x, sourceSolid.position.y, sourceSolid.position.z);
+  targetSolid.rotation.set(sourceSolid.rotation.x, -sourceSolid.rotation.y, -sourceSolid.rotation.z);
+  targetSolid.scale.set(sourceSolid.scale.x, sourceSolid.scale.y, sourceSolid.scale.z);
+}
+
+/**
+ * Finds the linked mirror partner sharing the same `mirrorPairId` in `solidsMap`.
+ */
+export function findLinkedMirrorPartner(solidsMap, solid) {
+  if (!solidsMap || !solid) return null;
+  const pairId = solid.meta?.mirrorPairId || solid.mirrorPairId;
+  if (!pairId) return null;
+  for (const candidate of solidsMap.values()) {
+    if (candidate.id === solid.id) continue;
+    const candPair = candidate.meta?.mirrorPairId || candidate.mirrorPairId;
+    if (candPair === pairId) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Replaces `targetSolid.geometry` with an X=0 mirrored copy of `sourceSolid.geometry`
+ * (disposing the previous geometry) and mirrors its transform symmetrically.
+ */
+export function syncMirrorGeometryAcrossX(sourceSolid, targetSolid) {
+  if (!sourceSolid?.geometry || !targetSolid) return null;
+  const mirroredGeo = createMirroredGeometry(sourceSolid.geometry, { x: true, y: false, z: false });
+  targetSolid.geometry?.dispose?.();
+  targetSolid.geometry = mirroredGeo;
+  mirrorTransformAcrossX(sourceSolid, targetSolid);
+  return mirroredGeo;
+}

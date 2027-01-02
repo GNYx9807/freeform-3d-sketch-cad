@@ -569,6 +569,14 @@ export class UIController {
     const selectedSolids = sel.map((id) => state.solids.get(id)).filter(Boolean);
     const hasSketch = sel.some((id) => state.sketches.has(id));
     const hasSolid = selectedSolids.length > 0;
+    const mirrorSyncBadge = document.getElementById('mirror-sync-badge');
+    if (mirrorSyncBadge) {
+      const showMirrorSync = Boolean(
+        state.mirror?.x &&
+        selectedSolids.some((s) => Boolean(s.meta?.mirrorPairId) && this.app.getActiveMirrorPartner?.(s))
+      );
+      mirrorSyncBadge.hidden = !showMirrorSync;
+    }
     const penBar = document.getElementById('pen-mode-bar');
     if (penBar) {
       penBar.hidden = state.tool !== 'sketch' || hasSketch || hasSolid;
