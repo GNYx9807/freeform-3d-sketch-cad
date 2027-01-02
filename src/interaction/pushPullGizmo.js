@@ -401,9 +401,13 @@ export class PushPullGizmo {
     const proj = new THREE.Vector3().subVectors(hitPt, this.originWorld).dot(this.normalWorld);
     const delta = proj - this.dragStartProj;
     const rawVal = this.baseValue + delta;
+    const prevValue = this.currentValue;
     this.currentValue = Math.round(rawVal * 2) / 2;
 
     if (this.mode === 'sketch' && this.sketch) {
+      if (this.currentValue === prevValue && this.previewMesh.visible === (Math.abs(this.currentValue) >= 1)) {
+        return true;
+      }
       if (Math.abs(this.currentValue) >= 1) {
         try {
           const pts = this.sketch.mode === 'raw' ? this.sketch.rawPoints : this.sketch.points;
@@ -418,16 +422,23 @@ export class PushPullGizmo {
       } else {
         this.previewMesh.visible = false;
       }
+      this.cb.onPreviewChange?.();
       return true;
     }
 
     if (this.mode === 'liveSession' && this.liveSession) {
       this.currentValue = Math.max(0.5, Math.round((this.baseValue + delta) * 2) / 2);
-      this.renderBadgeText();
+      if (this.currentValue !== prevValue) {
+        this.renderBadgeText();
+        this.cb.onPreviewChange?.();
+      }
       return true;
     }
 
     if (this.mode === 'autoSolid' && this.solid) {
+      if (this.currentValue === prevValue && this.previewMesh.visible === (Math.abs(this.currentValue) >= 0.5)) {
+        return true;
+      }
       this.renderBadgeText();
       if (Math.abs(this.currentValue) >= 0.5) {
         try {
@@ -446,15 +457,29 @@ export class PushPullGizmo {
       } else {
         this.previewMesh.visible = false;
       }
+      this.cb.onPreviewChange?.();
       return true;
     }
 
     if (this.mode === 'ribbon' && this.solid) {
       this.currentValue = Math.max(0.6, this.currentValue);
-      this.renderBadgeText();
+      if (this.currentValue !== prevValue) {
+        this.renderBadgeText();
+        this.cb.onPreviewChange?.();
+      }
       return true;
     }
 
+    return true;
+  }
+
+  cancelDrag() {
+    if (!this.dragging) return false;
+    this.dragging = false;
+    this.previewMesh.visible = false;
+    this.currentValue = this.baseValue;
+    this.renderBadgeText();
+    this.cb.onPreviewChange?.();
     return true;
   }
 
@@ -462,6 +487,7 @@ export class PushPullGizmo {
     if (!this.dragging) return false;
     this.dragging = false;
     this.previewMesh.visible = false;
+    this.cb.onPreviewChange?.();
 
     const val = this.currentValue;
     if (this.mode === 'liveSession' && this.liveSession && val >= 0.5 && Math.abs(val - this.baseValue) >= 0.25) {

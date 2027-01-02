@@ -12,7 +12,11 @@ function prepareBrushGeometry(geometry, matrix) {
   if (matrix) {
     geo.applyMatrix4(matrix);
   }
-  const nonIdx = geo.index ? geo.toNonIndexed() : geo;
+  let nonIdx = geo;
+  if (geo.index) {
+    nonIdx = geo.toNonIndexed();
+    geo.dispose();
+  }
   ensureUVAttribute(nonIdx);
   nonIdx.computeVertexNormals();
   return nonIdx;
@@ -27,28 +31,34 @@ export function performBoolean(geoA, matrixA, geoB, matrixB, operation = 'union'
 
   const prepA = prepareBrushGeometry(geoA, matrixA);
   const prepB = prepareBrushGeometry(geoB, matrixB);
+  let result = null;
+  let welded = null;
+  let stitched = null;
+  let rewelded = null;
+  let finalGeo = null;
 
-  const brushA = new Brush(prepA);
-  brushA.updateMatrixWorld(true);
+  try {
+    const brushA = new Brush(prepA);
+    brushA.updateMatrixWorld(true);
 
-  const brushB = new Brush(prepB);
-  brushB.updateMatrixWorld(true);
+    const brushB = new Brush(prepB);
+    brushB.updateMatrixWorld(true);
 
-  const result = sharedEvaluator.evaluate(brushA, brushB, op);
-  const welded = mergeAndWeld(result.geometry, 1e-4, { skipAreaFilter: true });
-  const stitched = resolveTJunctions(welded, 5e-4, 8);
-  const rewelded = mergeAndWeld(stitched, 1e-4, { skipAreaFilter: true });
-  const finalGeo = stitchBoundaryMicroGaps(rewelded, 1e-3, 3);
-  ensureOutwardNormals(finalGeo);
-
-  prepA.dispose();
-  prepB.dispose();
-  result.geometry.dispose();
-  welded.dispose();
-  stitched.dispose();
-  rewelded.dispose();
-
-  return finalGeo;
+    result = sharedEvaluator.evaluate(brushA, brushB, op);
+    welded = mergeAndWeld(result.geometry, 1e-4, { skipAreaFilter: true });
+    stitched = resolveTJunctions(welded, 5e-4, 8);
+    rewelded = mergeAndWeld(stitched, 1e-4, { skipAreaFilter: true });
+    finalGeo = stitchBoundaryMicroGaps(rewelded, 1e-3, 3);
+    ensureOutwardNormals(finalGeo);
+    return finalGeo;
+  } finally {
+    prepA?.dispose();
+    prepB?.dispose();
+    result?.geometry?.dispose();
+    if (welded && welded !== stitched && welded !== finalGeo) welded.dispose();
+    if (stitched && stitched !== rewelded && stitched !== finalGeo) stitched.dispose();
+    if (rewelded && rewelded !== finalGeo) rewelded.dispose();
+  }
 }
 
 /**
@@ -71,7 +81,7 @@ export function evaluateLiveBooleanMode({
   if (mode === 'separate') {
     const childGeo = createExtrudeGeometry(points2D, plane, { height: h, bevel: 0 });
     const childCheck = analyzeManifold(childGeo);
-    if (childCheck.openEdges > 0 || childCheck.nonManifoldEdges > 0) {
+    if (!childCheck.isWatertight) {
       childGeo.dispose();
       return {
         ok: false,
@@ -109,7 +119,7 @@ export function evaluateLiveBooleanMode({
       addGeo.dispose();
     }
     const check = analyzeManifold(mergedGeo);
-    if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+    if (!check.isWatertight) {
       mergedGeo.dispose();
       return {
         ok: false,
@@ -137,7 +147,7 @@ export function evaluateLiveBooleanMode({
       cutGeo.dispose();
     }
     const check = analyzeManifold(mergedGeo);
-    if (check.openEdges > 0 || check.nonManifoldEdges > 0 || check.triangleCount === 0) {
+    if (!check.isWatertight) {
       mergedGeo.dispose();
       return {
         ok: false,

@@ -47,6 +47,8 @@ export class InputRouter {
     this.drawing = false;
     this.activeDrawPointerType = null;
     this.activeDrawPointerId = null;
+    this.activeHandlePointerId = null;
+    this.longPressPointerId = null;
     this.strokePlane = null;
     this.strokeThreePlane = null;
     this.rawPoints2D = [];
@@ -63,6 +65,8 @@ export class InputRouter {
     this.lastTapPos = null;
     this.previewLine = null;
     this.activeTouches = new Set();
+    this._hoverRafId = null;
+    this._pendingHover = null;
 
     // 1-frame Digitizer Spike Guard + Live One-Euro Stabilizer + QuickShape + Long-Press state
     this.spikeGuard = new DigitizerSpikeGuard({ maxJumpPx: 45, maxDtMs: 30 });
@@ -85,20 +89,75 @@ export class InputRouter {
     this.handlePointerLeave = this.onPointerLeave.bind(this);
     this.handleKeyDown = this.onKeyDown.bind(this);
     this.handleKeyUp = this.onKeyUp.bind(this);
+    this.handleLostPointerCapture = this.onLostPointerCapture.bind(this);
+    this.handleFocusLoss = this.onFocusLoss.bind(this);
+    this.handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) this.onFocusLoss();
+    };
 
-    canvas.addEventListener('pointerdown', this.handlePointerDown);
+    // Capture phase on canvas guarantees InputRouter coordinates cleanly with OrbitControls
+    // (only handles event.target === canvas; never intercepts TransformControls or 2-finger pinch)
+    canvas.addEventListener('pointerdown', this.handlePointerDown, { capture: true });
     canvas.addEventListener('pointerleave', this.handlePointerLeave);
+    canvas.addEventListener('lostpointercapture', this.handleLostPointerCapture);
     window.addEventListener('pointermove', this.handlePointerMove);
     window.addEventListener('pointerup', this.handlePointerUp);
     window.addEventListener('pointercancel', this.handlePointerCancel);
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('blur', this.handleFocusLoss);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    }
   }
 
   setNDC(event) {
-    const rect = this.canvas.getBoundingClientRect();
-    this.ndc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-    this.ndc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+    const rect = this.cb.getCanvasRect?.() || this.canvas.getBoundingClientRect();
+    this.ndc.x = ((event.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    this.ndc.y = -((event.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
+  }
+
+  cancelHandleDrag() {
+    if (this.activeHandlePointerId === null) return false;
+    const pid = this.activeHandlePointerId;
+    this.activeHandlePointerId = null;
+    try { this.canvas.releasePointerCapture?.(pid); } catch {}
+    this.cb.onHandlePointerCancel?.();
+    if (!this.cb.isTransformDragging?.()) {
+      this.controls.enabled = true;
+    }
+    return true;
+  }
+
+  onLostPointerCapture(event) {
+    if (this.activeHandlePointerId !== null && event.pointerId === this.activeHandlePointerId) {
+      this.cancelHandleDrag();
+      return;
+    }
+    if (this.drawing && event.pointerId === this.activeDrawPointerId) {
+      this.cancelStroke();
+    }
+  }
+
+  onFocusLoss() {
+    this.activeTouches.clear();
+    this.spaceDown = false;
+    this.clearTimers();
+    this.pointerDownPos = null;
+    this.pointerStartClient = null;
+    this.lastClientPos = null;
+    this.longPressPointerId = null;
+    if (this._hoverRafId) {
+      cancelAnimationFrame(this._hoverRafId);
+      this._hoverRafId = null;
+      this._pendingHover = null;
+    }
+    this.cancelHandleDrag();
+    if (this.drawing) {
+      this.cancelStroke();
+    } else if (!this.cb.isTransformDragging?.()) {
+      this.controls.enabled = true;
+    }
   }
 
   onKeyDown(e) {
@@ -177,9 +236,25 @@ export class InputRouter {
   }
 
   onPointerDown(event) {
+    // Capture-phase safety: only act on events targeting the 3D canvas itself
+    if (event.target && event.target !== this.canvas) {
+      return;
+    }
+
+    // Never interfere when TransformControls (Move/Rotate/Scale gizmo) is actively hovered or dragging
+    if (this.cb.isTransformDragging?.()) {
+      return;
+    }
+
+    // Ignore stray pointers while PushPullGizmo is being dragged
+    if (this.activeHandlePointerId !== null && event.pointerId !== this.activeHandlePointerId) {
+      return;
+    }
+
     // Strict palm & pointer isolation while an active stroke is in progress:
     // - If stylus ('pen') is drawing, ignore any touch (palm/finger) or other pointerId completely.
-    // - If finger ('touch') is drawing and a 2nd finger touches down, hand off cleanly to 2-finger zoom/pan.
+    // - If finger ('touch') is drawing and a 2nd finger touches down, hand off cleanly to 2-finger zoom/pan
+    //   BEFORE OrbitControls runs on bubble phase!
     if (this.drawing) {
       if (this.activeDrawPointerType === 'touch' && event.pointerType === 'touch' && event.pointerId !== this.activeDrawPointerId) {
         this.activeTouches.add(event.pointerId);
@@ -188,6 +263,7 @@ export class InputRouter {
         return;
       }
       if (shouldIgnorePointerDuringDraw(this, event)) {
+        event.stopImmediatePropagation?.();
         return;
       }
     }
@@ -202,22 +278,28 @@ export class InputRouter {
     this.quickShape = null;
     this.pointerStartClient = { x: event.clientX, y: event.clientY };
     this.lastClientPos = { x: event.clientX, y: event.clientY };
+    this.longPressPointerId = event.pointerId;
     this.strokePathPx = 0;
 
-    // Let active push/pull handle consume drag first
+    // Let active push/pull handle consume drag first (with strict pointerId & capture)
     if (this.cb.onHandlePointerDown && this.cb.onHandlePointerDown(this.ndc, event)) {
+      this.activeHandlePointerId = event.pointerId;
       this.controls.enabled = false;
+      try { this.canvas.setPointerCapture?.(event.pointerId); } catch {}
+      event.stopImmediatePropagation?.();
       return;
     }
 
-    // Arm Long-Press Quick Menu (~450 ms stationary < 6 px over an existing 3D solid in Select or Draw)
+    // Arm Long-Press Quick Menu (~450 ms stationary < 6 px over an existing 3D solid in Select or Draw, except Line tool)
     const stateForLP = this.cb.getState();
-    if ((stateForLP.tool === 'select' || stateForLP.tool === 'sketch') && (event.button === 0 || event.pointerType === 'pen' || (event.pointerType === 'touch' && this.activeTouches.size === 1))) {
+    const isLineTool = stateForLP.tool === 'sketch' && (stateForLP.drawShape || 'freehand') === 'line';
+    if (!isLineTool && (stateForLP.tool === 'select' || stateForLP.tool === 'sketch') && (event.button === 0 || event.pointerType === 'pen' || (event.pointerType === 'touch' && this.activeTouches.size === 1))) {
       const lpNdc = this.ndc.clone();
       const lpX = event.clientX;
       const lpY = event.clientY;
       this.longPressTimer = setTimeout(() => {
         if (!this.pointerStartClient || !this.lastClientPos) return;
+        if (this.cb.isTransformDragging?.()) return;
         const movedPx = Math.hypot(this.lastClientPos.x - this.pointerStartClient.x, this.lastClientPos.y - this.pointerStartClient.y);
         if (!shouldTriggerLongPress({ movedPx, pathPx: this.strokePathPx })) return;
         const hit = this.cb.pickSurfaceHit?.(lpNdc);
@@ -226,7 +308,6 @@ export class InputRouter {
         this.longPressTriggered = true;
         if (this.drawing) {
           this.cancelStroke();
-          this.controls.enabled = true;
         }
         this.pointerDownPos = null;
         this.cb.onLongPressSolid?.(hit, lpX, lpY);
@@ -258,6 +339,9 @@ export class InputRouter {
         this.activeDrawPointerType = event.pointerType;
         this.activeDrawPointerId = event.pointerId;
         this.controls.enabled = false;
+        if (event.pointerType !== 'touch') {
+          event.stopImmediatePropagation?.();
+        }
         this.cb.onStrokeDrawingStateChange?.(true);
         this.cb.onGrazingAngleChange?.(false);
         this.rawPoints2D = [this.workplane.projectPointTo2D(hitPt, this.strokePlane)];
@@ -404,6 +488,9 @@ export class InputRouter {
       this.activeDrawPointerType = event.pointerType;
       this.activeDrawPointerId = event.pointerId;
       this.controls.enabled = false;
+      if (event.pointerType !== 'touch') {
+        event.stopImmediatePropagation?.();
+      }
       this.cb.onStrokeDrawingStateChange?.(true);
       this.cb.onGrazingAngleChange?.(false);
       this.rawPoints2D = [start2D];
@@ -418,22 +505,64 @@ export class InputRouter {
     }
   }
 
+  processHoverMove(hoverEv) {
+    if (this.drawing || this.activeHandlePointerId !== null) return;
+    const state = this.cb.getState();
+    const snapAllowed = state.snapEnabled && state.tool === 'sketch';
+    if (!snapAllowed) {
+      this.cb.clearSnapIndicator?.();
+      this.cb.onHoverFeatureEdge?.(null, null);
+      this.cb.onGrazingAngleChange?.(false);
+      this.cb.onHoverLeave?.();
+      return;
+    }
+
+    this.setNDC(hoverEv);
+    this.raycaster.setFromCamera(this.ndc, this.camera);
+    const anchor = this.cb.findMagneticAnchor?.(hoverEv.clientX, hoverEv.clientY, hoverEv.pointerType, this.raycaster);
+    if (anchor) {
+      this.cb.onGrazingAngleChange?.(false);
+      const normal = anchor.faceNormal || this.workplane.getActivePlane().normal;
+      this.cb.onHoverPoint?.(anchor.point, normal, { showRing: true, anchorKind: anchor.kind });
+      if (anchor.kind === 'edge' && anchor.edgeSegment) {
+        this.cb.onHoverFeatureEdge?.(anchor.edgeSegment[0], anchor.edgeSegment[1]);
+      } else {
+        this.cb.onHoverFeatureEdge?.(null, null);
+      }
+    } else {
+      this.cb.onHoverFeatureEdge?.(null, null);
+      const plane = this.workplane.getActivePlane();
+      const safeHit = intersectWorkplaneSafe(this.raycaster.ray, plane, { maxDistMm: 500 });
+      this.cb.onGrazingAngleChange?.(safeHit.grazing);
+      if (safeHit.point) {
+        this.cb.onHoverPoint?.(safeHit.point, plane.normal, { showRing: true, anchorKind: 'plane' });
+      } else {
+        this.cb.onHoverLeave?.();
+      }
+    }
+  }
+
   onPointerMove(event) {
     // Strict pointer isolation BEFORE mutating NDC, lastClientPos, or strokePathPx
     if (shouldIgnorePointerDuringDraw(this, event)) {
       return;
     }
 
-    this.setNDC(event);
-
-    if (this.cb.onHandlePointerMove && this.cb.onHandlePointerMove(this.ndc, event)) {
+    // Strict pointerId isolation during PushPullGizmo drag
+    if (this.activeHandlePointerId !== null) {
+      if (event.pointerId !== this.activeHandlePointerId) return;
+      this.setNDC(event);
+      this.cb.onHandlePointerMove?.(this.ndc, event);
       return;
     }
 
-    const state = this.cb.getState();
-    const snapAllowed = state.snapEnabled && (state.tool === 'sketch' || event.pointerType === 'pen' || (event.pointerType === 'touch' && state.fingerDraw));
+    this.setNDC(event);
 
-    if (this.lastClientPos) {
+    const state = this.cb.getState();
+    // Respect active toolbar tool even for stylus hover (do not run snap pipeline in Select/Measure/Slice)
+    const snapAllowed = state.snapEnabled && state.tool === 'sketch';
+
+    if (this.lastClientPos && (this.drawing || event.pointerId === this.longPressPointerId)) {
       this.strokePathPx += Math.hypot(event.clientX - this.lastClientPos.x, event.clientY - this.lastClientPos.y);
       this.lastClientPos = { x: event.clientX, y: event.clientY };
       if (this.pointerStartClient && Math.hypot(event.clientX - this.pointerStartClient.x, event.clientY - this.pointerStartClient.y) >= 6) {
@@ -488,27 +617,23 @@ export class InputRouter {
       }
 
       if (snapAllowed) {
-        this.raycaster.setFromCamera(this.ndc, this.camera);
-        const anchor = this.cb.findMagneticAnchor?.(event.clientX, event.clientY, event.pointerType, this.raycaster);
-        if (anchor) {
-          this.cb.onGrazingAngleChange?.(false);
-          const normal = anchor.faceNormal || this.workplane.getActivePlane().normal;
-          this.cb.onHoverPoint?.(anchor.point, normal, { showRing: true, anchorKind: anchor.kind });
-          if (anchor.kind === 'edge' && anchor.edgeSegment) {
-            this.cb.onHoverFeatureEdge?.(anchor.edgeSegment[0], anchor.edgeSegment[1]);
-          } else {
-            this.cb.onHoverFeatureEdge?.(null, null);
-          }
-        } else {
-          this.cb.onHoverFeatureEdge?.(null, null);
-          const plane = this.workplane.getActivePlane();
-          const safeHit = intersectWorkplaneSafe(this.raycaster.ray, plane, { maxDistMm: 500 });
-          this.cb.onGrazingAngleChange?.(safeHit.grazing);
-          if (safeHit.point) {
-            this.cb.onHoverPoint?.(safeHit.point, plane.normal, { showRing: true, anchorKind: 'plane' });
-          } else {
-            this.cb.onHoverLeave?.();
-          }
+        // Coalesce high-rate (120 Hz) hover snapping to once per display frame
+        this._pendingHover = {
+          clientX: event.clientX,
+          clientY: event.clientY,
+          pointerType: event.pointerType,
+        };
+        if (!this._hoverRafId && typeof requestAnimationFrame === 'function') {
+          this._hoverRafId = requestAnimationFrame(() => {
+            this._hoverRafId = null;
+            const ev = this._pendingHover;
+            this._pendingHover = null;
+            if (ev) this.processHoverMove(ev);
+          });
+        } else if (typeof requestAnimationFrame !== 'function') {
+          const ev = this._pendingHover;
+          this._pendingHover = null;
+          if (ev) this.processHoverMove(ev);
         }
       } else {
         this.cb.clearSnapIndicator?.();
@@ -620,12 +745,29 @@ export class InputRouter {
       this.activeTouches.delete(event.pointerId);
     }
 
+    // Strict pointerId isolation during PushPullGizmo drag
+    if (this.activeHandlePointerId !== null) {
+      if (event.pointerId !== this.activeHandlePointerId) return;
+      const pid = this.activeHandlePointerId;
+      this.activeHandlePointerId = null;
+      try { this.canvas.releasePointerCapture?.(pid); } catch {}
+      this.clearTimers();
+      this.cb.onHandlePointerUp?.(event);
+      if (!this.cb.isTransformDragging?.()) {
+        this.controls.enabled = true;
+      }
+      return;
+    }
+
     // Strict pointer isolation: lifting a stray palm/finger while stylus is drawing must NOT affect active stroke or timers!
     if (shouldIgnorePointerDuringDraw(this, event)) {
       return;
     }
 
     this.clearTimers();
+    this.pointerStartClient = null;
+    this.lastClientPos = null;
+    this.longPressPointerId = null;
 
     if (this.longPressTriggered) {
       this.longPressTriggered = false;
@@ -634,7 +776,9 @@ export class InputRouter {
     }
 
     if (this.cb.onHandlePointerUp && this.cb.onHandlePointerUp(event)) {
-      this.controls.enabled = true;
+      if (!this.cb.isTransformDragging?.()) {
+        this.controls.enabled = true;
+      }
       return;
     }
 
@@ -726,10 +870,20 @@ export class InputRouter {
     if (event.pointerType === 'touch') {
       this.activeTouches.delete(event.pointerId);
     }
+    if (this.activeHandlePointerId !== null && event.pointerId === this.activeHandlePointerId) {
+      this.cancelHandleDrag();
+      return;
+    }
     if (this.drawing && event.pointerId === this.activeDrawPointerId) {
-      this.canvas.releasePointerCapture?.(event.pointerId);
       this.cancelStroke();
-      this.controls.enabled = true;
+      return;
+    }
+    if (!this.drawing && (this.longPressPointerId === null || event.pointerId === this.longPressPointerId)) {
+      this.clearTimers();
+      this.pointerStartClient = null;
+      this.lastClientPos = null;
+      this.pointerDownPos = null;
+      this.longPressPointerId = null;
     }
   }
 
@@ -744,26 +898,48 @@ export class InputRouter {
   cancelStroke() {
     this.clearTimers();
     this.spikeGuard.flush();
+    const prevId = this.activeDrawPointerId;
     this.drawing = false;
     this.activeDrawPointerType = null;
     this.activeDrawPointerId = null;
     this.startSnapPoint = null;
     this.endSnapPoint = null;
     this.quickShape = null;
+    this.strokeMode = 'sketch';
+    this.shapeAnchor2D = null;
+    this.pointerStartClient = null;
+    this.lastClientPos = null;
+    this.longPressPointerId = null;
     this.rawPoints2D = [];
+    if (prevId !== null) {
+      try { this.canvas.releasePointerCapture?.(prevId); } catch {}
+    }
+    if (!this.cb.isTransformDragging?.()) {
+      this.controls.enabled = true;
+    }
     this.cb.onStrokeDrawingStateChange?.(false);
+    this.cb.onGrazingAngleChange?.(false);
     this.cb.onAxisGuideChange?.(null, null, null);
     this.cb.clearSnapIndicator?.();
     this.cb.onStrokeCancel?.();
   }
 
   dispose() {
-    this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    if (this._hoverRafId) {
+      cancelAnimationFrame(this._hoverRafId);
+      this._hoverRafId = null;
+    }
+    this.canvas.removeEventListener('pointerdown', this.handlePointerDown, { capture: true });
     this.canvas.removeEventListener('pointerleave', this.handlePointerLeave);
+    this.canvas.removeEventListener('lostpointercapture', this.handleLostPointerCapture);
     window.removeEventListener('pointermove', this.handlePointerMove);
     window.removeEventListener('pointerup', this.handlePointerUp);
     window.removeEventListener('pointercancel', this.handlePointerCancel);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('blur', this.handleFocusLoss);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    }
   }
 }

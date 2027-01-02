@@ -16,7 +16,7 @@ import { build3MF, readZipEntries } from '../src/geometry/export3mf.js';
 import { validateDesignPayload } from '../src/ai/designSchema.js';
 import { reconstructDesign } from '../src/ai/reconstructor.js';
 import { createMcpHandler, MCP_TOOLS } from '../mcp/server.js';
-import { parseSTLBuffer, parseOBJText } from '../src/geometry/importMesh.js';
+import { parseSTLBuffer, parseOBJText, validateSTLBuffer } from '../src/geometry/importMesh.js';
 import { resizeSketchToDimension, resizeSolidAnchored, scaleSolidToMeasuredDistance } from '../src/geometry/dimensions.js';
 import { createLinearArray, createCircularArray } from '../src/geometry/array.js';
 import { createFastenerCutterGeometry, getFastenerDimensions, orientGeometryToSurface } from '../src/geometry/fasteners.js';
@@ -35,7 +35,7 @@ import { getViewCubePose, computeZoomToFitPose, getAdjacentViewCubeFace } from '
 import { stabilizeStrokePoints, DigitizerSpikeGuard } from '../src/sketch/stabilizer.js';
 import { captureWebGLCreationError } from '../src/scene/SceneManager.js';
 import { detectQuickShape, snapAngle2D, shouldTriggerLongPress } from '../src/sketch/quickShape.js';
-import { shouldSnapDuringMove, shouldIgnorePointerDuringDraw } from '../src/interaction/inputRouter.js';
+import { shouldSnapDuringMove, shouldIgnorePointerDuringDraw, InputRouter } from '../src/interaction/inputRouter.js';
 
 const XZ_PLANE = {
   origin: new THREE.Vector3(0, 0, 0),
@@ -2202,4 +2202,173 @@ test('WebGL Tier Fallback & Error Capture surfaces real webglcontextcreationerro
   assert.equal(res.ok, false);
   assert.equal(res.statusMessage, 'Could not create WebGL context: GPU process crashed');
   assert.equal(listeners.size, 0, 'Event listener must be cleaned up');
+});
+
+test('[GEO-01] Empty CSG subtraction returns non-disposed empty geo flagged isWatertight:false', () => {
+  const small = new THREE.BoxGeometry(5, 5, 5);
+  const big = new THREE.BoxGeometry(40, 40, 40);
+  const res = performBoolean(small, null, big, null, 'subtract');
+  const check = analyzeManifold(res);
+  assert.equal(check.triangleCount, 0);
+  assert.equal(check.isWatertight, false, 'Empty CSG must be rejected by !check.isWatertight guards');
+  res.dispose();
+  small.dispose();
+  big.dispose();
+});
+
+test('[IO-01] Malformed 84-byte binary STL OOM bomb and truncated STL are rejected safely before STLLoader', () => {
+  const bomb = new ArrayBuffer(84);
+  new DataView(bomb).setUint32(80, 50_000_000, true); // 50M faces declared in 84 bytes!
+  assert.throws(() => validateSTLBuffer(bomb), /limit|Corrupted/i);
+  assert.throws(() => parseSTLBuffer(bomb), /limit|Corrupted/i);
+
+  const truncated = new ArrayBuffer(12);
+  assert.throws(() => validateSTLBuffer(truncated), /truncated|corrupted/i);
+
+  const empty = new ArrayBuffer(0);
+  assert.throws(() => validateSTLBuffer(empty), /empty/i);
+});
+
+test('[DATA-01] sanitizeSnapshot deep-clones meta and params so post-Undo edits never mutate history', () => {
+  const state = new AppState();
+  const geo = createExtrudeGeometry(
+    [{ x: -10, y: -10 }, { x: 10, y: -10 }, { x: 10, y: 10 }, { x: -10, y: 10 }],
+    XZ_PLANE,
+    { height: 6, bevel: 0 }
+  );
+  state.solids.set('s1', {
+    id: 's1', name: 'Block', visible: true, kind: 'extrude',
+    meta: { sourceType: 'autoSolid', height: 6, mirrorPairId: 'mpair_1' },
+    position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1),
+    geometry: geo,
+  });
+  state.sketches.set('sk1', {
+    id: 'sk1', name: 'Circle 1', visible: true, type: 'circle', closed: true,
+    mode: 'clean', snapStrength: 1, confidence: 1,
+    params: { cx: 0, cy: 0, radius: 15 },
+    plane: { ...XZ_PLANE, label: 'XZ' },
+    rawPoints: [{ x: 15, y: 0 }, { x: 0, y: 15 }, { x: -15, y: 0 }],
+    cleanPoints: [{ x: 15, y: 0 }, { x: 0, y: 15 }, { x: -15, y: 0 }],
+    points: [{ x: 15, y: 0 }, { x: 0, y: 15 }, { x: -15, y: 0 }],
+  });
+  state.pushHistory();
+
+  const histSnap = state.history[0];
+  const restored = sanitizeSnapshot(histSnap);
+  restored.solids[0].meta.height = 99;
+  restored.sketches[0].params.radius = 77;
+
+  assert.equal(histSnap.solids[0].meta.height, 6, 'History solid meta must remain immutable');
+  assert.equal(histSnap.sketches[0].params.radius, 15, 'History sketch params must remain immutable');
+
+  restored.solids[0].geometry.dispose();
+  geo.dispose();
+});
+
+test('[DATA-03] Autosave clear() cancels pending payload and async save never drops concurrent edits', async () => {
+  const mem = new Map();
+  let releaseSlowSave = null;
+  let slowMode = false;
+  const store = createAutosaveStore({
+    async get(k) { return mem.get(k); },
+    async set(k, v) {
+      if (slowMode) {
+        await new Promise((r) => { releaseSlowSave = r; });
+      }
+      mem.set(k, v);
+    },
+    async delete(k) { mem.delete(k); },
+  });
+
+  // Case 1: schedule -> clear() -> flush() must NOT resurrect deleted scene!
+  const mgr = new AutosaveManager({ store, delayMs: 5000 });
+  mgr.schedule(() => ({ sketches: [], solids: [{ id: 'deleted' }] }));
+  await mgr.clear();
+  const resAfterClear = await mgr.flush();
+  assert.equal(resAfterClear, null);
+  assert.equal(await mgr.load(), null, 'Deleted scene must never be resurrected on tab hide flush');
+
+  // Case 2: concurrent edit v2 during async save of v1 must keep needsAutosave() === true
+  const state = new AppState();
+  state.markDirty(); // dirtyVersion = 1
+  slowMode = true;
+  const mgr2 = new AutosaveManager({
+    store,
+    delayMs: 5000,
+    onSaved: (_ts, savedVersion) => state.markAutosaved(savedVersion),
+  });
+  mgr2.schedule(() => ({ v: 1 }), () => state.dirtyVersion);
+  const pSave1 = mgr2.flush();
+  await Promise.resolve(); // allow queued store.save() microtask to start
+  state.markDirty(); // dirtyVersion = 2 while v1 is still saving!
+  releaseSlowSave();
+  await pSave1;
+  assert.equal(state.lastAutosavedVersion, 1);
+  assert.equal(state.needsAutosave(), true, 'Concurrent edit v2 must NOT be marked as saved when v1 completes');
+
+  mgr.dispose();
+  mgr2.dispose();
+});
+
+test('[INP-01/02/03] InputRouter cancelStroke restores OrbitControls, ignores non-canvas targets, and respects TransformControls', () => {
+  const listeners = new Map();
+  const mockCanvas = {
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
+    setPointerCapture() {},
+    releasePointerCapture() {},
+  };
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  try {
+    const cam = new THREE.PerspectiveCamera(42, 800 / 600, 0.5, 5000);
+    cam.position.set(0, 100, 100);
+    cam.lookAt(0, 0, 0);
+    const controls = { enabled: true, target: new THREE.Vector3() };
+    const workplane = {
+      mode: 'XZ',
+      surfaceLock: null,
+      getActivePlane: () => ({ ...XZ_PLANE, label: 'XZ' }),
+      getThreePlane: () => new THREE.Plane(new THREE.Vector3(0, 1, 0), 0),
+      projectPointTo2D: (pt) => ({ x: pt.x, y: -pt.z }),
+      clearSurfaceLock() {},
+    };
+    let transformDragging = false;
+    let strokeCancelled = false;
+    const state = new AppState();
+    const router = new InputRouter(mockCanvas, cam, controls, workplane, {
+      getState: () => state,
+      getSolidMeshes: () => [],
+      isTransformDragging: () => transformDragging,
+      onStrokeCancel: () => { strokeCancelled = true; },
+    });
+
+    // Mid-stroke cancelStroke() must restore controls.enabled = true
+    router.drawing = true;
+    router.activeDrawPointerId = 7;
+    controls.enabled = false;
+    router.cancelStroke();
+    assert.equal(controls.enabled, true, 'cancelStroke must restore OrbitControls.enabled');
+    assert.equal(router.drawing, false);
+    assert.equal(strokeCancelled, true);
+
+    // Non-canvas event.target must be ignored in capture phase
+    router.onPointerDown({ target: { tagName: 'BUTTON' }, clientX: 400, clientY: 300, pointerId: 2, pointerType: 'pen', button: 0 });
+    assert.equal(router.drawing, false);
+
+    // TransformControls dragging must not be intercepted by InputRouter
+    transformDragging = true;
+    controls.enabled = false;
+    router.onPointerDown({ target: mockCanvas, clientX: 400, clientY: 300, pointerId: 3, pointerType: 'pen', button: 0 });
+    assert.equal(router.drawing, false);
+    assert.equal(controls.enabled, false, 'Must not disturb TransformControls lock');
+
+    router.dispose();
+  } finally {
+    globalThis.window = prevWin;
+  }
 });

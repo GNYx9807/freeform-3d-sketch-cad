@@ -67,7 +67,25 @@ export function createAutosaveStore(adapter = null) {
 
   let dbPromise = null;
   const getDB = () => {
-    if (!dbPromise) dbPromise = openIndexedDB().catch(() => null);
+    if (!dbPromise) {
+      dbPromise = openIndexedDB()
+        .then((db) => {
+          if (!db) {
+            dbPromise = null;
+            return null;
+          }
+          db.onclose = () => { dbPromise = null; };
+          db.onversionchange = () => {
+            try { db.close(); } catch {}
+            dbPromise = null;
+          };
+          return db;
+        })
+        .catch(() => {
+          dbPromise = null;
+          return null;
+        });
+    }
     return dbPromise;
   };
 
@@ -82,6 +100,7 @@ export function createAutosaveStore(adapter = null) {
           tx.objectStore(STORE_NAME).put(record, SESSION_KEY);
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
         });
         return record.updatedAt;
       } catch {
@@ -98,6 +117,7 @@ export function createAutosaveStore(adapter = null) {
           const req = tx.objectStore(STORE_NAME).get(SESSION_KEY);
           req.onsuccess = () => resolve(req.result || null);
           req.onerror = () => reject(req.error);
+          tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
         });
       } catch {
         return null;
@@ -113,6 +133,7 @@ export function createAutosaveStore(adapter = null) {
           tx.objectStore(STORE_NAME).delete(SESSION_KEY);
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
         });
         return true;
       } catch {
@@ -123,8 +144,8 @@ export function createAutosaveStore(adapter = null) {
 }
 
 /**
- * Debounced autosave manager with automatic flush on tab hide / pagehide
- * for reliable iPadOS Safari and Android Chrome session recovery.
+ * Debounced autosave manager with serialized queue, generation guard (prevents stale saves
+ * from resurrecting cleared sessions), version tracking, and automatic flush on tab hide / pagehide.
  */
 export class AutosaveManager {
   constructor(options = {}) {
@@ -132,8 +153,11 @@ export class AutosaveManager {
     this.delayMs = options.delayMs ?? 800;
     this.onSaved = options.onSaved || null;
     this.getPayload = null;
+    this.getVersion = null;
     this.timer = null;
     this.disposed = false;
+    this._generation = 0;
+    this._opChain = Promise.resolve();
 
     this.handleVisibility = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
@@ -152,45 +176,78 @@ export class AutosaveManager {
     }
   }
 
-  schedule(getPayloadFn) {
+  schedule(getPayloadFn, getVersionFn = null) {
     if (this.disposed) return;
     this.getPayload = getPayloadFn;
+    this.getVersion = getVersionFn;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.flush();
     }, this.delayMs);
   }
 
-  async flush() {
+  flush() {
     clearTimeout(this.timer);
     this.timer = null;
-    if (!this.getPayload || this.disposed) return null;
+    if (!this.getPayload || this.disposed) return Promise.resolve(null);
     const getter = this.getPayload;
+    const versionGetter = this.getVersion;
     this.getPayload = null;
+    this.getVersion = null;
+
+    let payload = null;
+    let savedVersion = undefined;
     try {
-      const payload = getter();
-      if (!payload) return null;
-      const ts = await this.store.save(payload);
-      if (ts && this.onSaved) this.onSaved(ts);
-      return ts;
+      savedVersion = versionGetter ? versionGetter() : undefined;
+      payload = getter();
     } catch {
-      return null;
+      return Promise.resolve(null);
     }
+    if (!payload) return Promise.resolve(null);
+
+    const gen = ++this._generation;
+    const run = this._opChain.then(async () => {
+      if (this.disposed || gen !== this._generation) return null;
+      try {
+        const ts = await this.store.save(payload);
+        if (ts && !this.disposed && gen === this._generation && this.onSaved) {
+          this.onSaved(ts, savedVersion);
+        }
+        return ts;
+      } catch {
+        return null;
+      }
+    });
+    this._opChain = run.catch(() => {});
+    return run;
   }
 
   async load() {
+    await this._opChain.catch(() => {});
     return this.store.load();
   }
 
-  async clear() {
+  clear() {
     clearTimeout(this.timer);
     this.timer = null;
-    return this.store.clear();
+    this.getPayload = null;
+    this.getVersion = null;
+    const gen = ++this._generation;
+    const run = this._opChain.then(async () => {
+      if (gen !== this._generation) return false;
+      return this.store.clear();
+    });
+    this._opChain = run.catch(() => {});
+    return run;
   }
 
   dispose() {
     this.disposed = true;
     clearTimeout(this.timer);
+    this.timer = null;
+    this.getPayload = null;
+    this.getVersion = null;
+    this._generation++;
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibility);
     }

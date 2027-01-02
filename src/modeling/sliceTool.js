@@ -81,6 +81,10 @@ export function sliceSolidWithCurve(solidGeometry, solidMatrix, points2D, viewPl
   try {
     partA = performBoolean(solidGeometry, solidMatrix, prismGeo, null, 'subtract');
     partB = performBoolean(solidGeometry, solidMatrix, prismGeo, null, 'intersect');
+  } catch (err) {
+    partA?.dispose();
+    partB?.dispose();
+    throw err;
   } finally {
     prismGeo.dispose();
   }

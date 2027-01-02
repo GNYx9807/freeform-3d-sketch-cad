@@ -92,6 +92,7 @@ export function combineGeometriesSimple(geometries) {
   out.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   out.setIndex(indices);
   const welded = mergeAndWeld(out, 1e-4);
+  out.dispose();
   ensureOutwardNormals(welded);
   return welded;
 }

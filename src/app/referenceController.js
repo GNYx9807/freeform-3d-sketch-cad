@@ -82,6 +82,21 @@ export class ReferenceAndSliceController {
     }
   }
 
+  cancelPendingSliceSilent(restoreTargetVisibility = false) {
+    if (!this.pendingSlice) return;
+    const { targetId, wasVisible, partA, partB } = this.pendingSlice;
+    this.pendingSlice = null;
+    partA?.dispose();
+    partB?.dispose();
+    this.app.sceneMgr.clearSlicePreview();
+    const bar = document.getElementById('slice-bar');
+    if (bar) bar.hidden = true;
+    if (restoreTargetVisibility) {
+      const target = this.app.state.solids.get(targetId);
+      if (target) target.visible = wasVisible;
+    }
+  }
+
   resolvePendingSlice(choice) {
     if (!this.pendingSlice) return;
     const { targetId, wasVisible, partA, partB } = this.pendingSlice;

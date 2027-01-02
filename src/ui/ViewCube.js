@@ -141,6 +141,7 @@ export class ViewCubeController {
 
     this.root.addEventListener('pointerdown', (e) => {
       e.stopPropagation();
+      if (this._dragPointerId !== null) return;
       if (this.sceneEl && this.sceneEl.contains(e.target)) {
         this._dragPointerId = e.pointerId;
         this._dragStart = { x: e.clientX, y: e.clientY };
@@ -149,7 +150,7 @@ export class ViewCubeController {
       }
     });
 
-    window.addEventListener('pointermove', (e) => {
+    this._onWindowMove = (e) => {
       if (this._dragPointerId === null || e.pointerId !== this._dragPointerId) return;
       const totalDist = Math.hypot(e.clientX - this._dragStart.x, e.clientY - this._dragStart.y);
       if (totalDist >= 6) {
@@ -161,14 +162,25 @@ export class ViewCubeController {
         this._dragLast = { x: e.clientX, y: e.clientY };
         this.cb.onDragOrbit?.(dx, dy);
       }
-    });
+    };
 
-    const endDrag = (e) => {
+    this._onWindowEnd = (e) => {
       if (this._dragPointerId === null || e.pointerId !== this._dragPointerId) return;
       this._dragPointerId = null;
+      if (this._didDrag) {
+        // If pointer ended outside the widget or was cancelled, no trailing `click` will fire on root;
+        // reset `_didDrag` so the next button tap (3D / Fit / arrows) is never swallowed!
+        const insideRoot = typeof Node !== 'undefined' && e.target instanceof Node && this.root.contains(e.target);
+        if (e.type === 'pointercancel' || !insideRoot) {
+          this._didDrag = false;
+        } else {
+          setTimeout(() => { this._didDrag = false; }, 0);
+        }
+      }
     };
-    window.addEventListener('pointerup', endDrag);
-    window.addEventListener('pointercancel', endDrag);
+    window.addEventListener('pointermove', this._onWindowMove);
+    window.addEventListener('pointerup', this._onWindowEnd);
+    window.addEventListener('pointercancel', this._onWindowEnd);
 
     this.root.addEventListener('click', (e) => {
       e.stopPropagation();

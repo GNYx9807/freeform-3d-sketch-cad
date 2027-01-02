@@ -63,6 +63,7 @@ export class AIController {
     const res = reconstructDesign(payload);
     const { state } = this.app;
     if (res.mode === 'replace') {
+      this.app.cancelTransientSessions?.(false);
       for (const s of state.solids.values()) s.geometry.dispose();
       state.solids.clear();
     }

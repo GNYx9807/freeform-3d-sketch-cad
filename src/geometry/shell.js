@@ -76,8 +76,10 @@ export function createShellGeometry(geometry, options = {}) {
   ensureUVAttribute(inner);
   ensureOutwardNormals(inner);
 
-  const result = performBoolean(outer, null, inner, null, 'subtract');
-  outer.dispose();
-  inner.dispose();
-  return result;
+  try {
+    return performBoolean(outer, null, inner, null, 'subtract');
+  } finally {
+    outer.dispose();
+    inner.dispose();
+  }
 }

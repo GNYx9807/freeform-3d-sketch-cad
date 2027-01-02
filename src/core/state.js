@@ -143,11 +143,14 @@ export function serializeGeometryBinary(geo) {
   return snapshot;
 }
 
+const MAX_DESERIALIZE_FLOATS = 250000 * 9;
+const MAX_DESERIALIZE_INDICES = 250000 * 3;
+
 export function deserializeGeometry(data) {
   const rawPos = data?.position;
   const isPosArray = Array.isArray(rawPos);
   const isPosTyped = rawPos instanceof Float32Array || (ArrayBuffer.isView(rawPos) && !(rawPos instanceof DataView));
-  if (!data || (!isPosArray && !isPosTyped) || rawPos.length < 9 || rawPos.length % 3 !== 0) {
+  if (!data || (!isPosArray && !isPosTyped) || rawPos.length < 9 || rawPos.length % 3 !== 0 || rawPos.length > MAX_DESERIALIZE_FLOATS) {
     return null;
   }
 
@@ -168,7 +171,7 @@ export function deserializeGeometry(data) {
   const isIdxArray = Array.isArray(rawIdx);
   const isIdxTyped = ArrayBuffer.isView(rawIdx) && !(rawIdx instanceof DataView);
   if ((isIdxArray || isIdxTyped) && rawIdx.length > 0) {
-    if (rawIdx.length % 3 !== 0) {
+    if (rawIdx.length % 3 !== 0 || rawIdx.length > MAX_DESERIALIZE_INDICES) {
       geo.dispose();
       return null;
     }
@@ -229,6 +232,7 @@ export function sanitizeSnapshot(snap) {
         }
         sketches.push({
           ...sk,
+          params: sk.params && typeof sk.params === 'object' ? structuredClone(sk.params) : {},
           is3DPolyline: true,
           points3D: pts3,
           plane,
@@ -248,6 +252,7 @@ export function sanitizeSnapshot(snap) {
         }
         sketches.push({
           ...sk,
+          params: sk.params && typeof sk.params === 'object' ? structuredClone(sk.params) : {},
           is3DPolyline: false,
           plane,
           rawPoints: rawPoints.length >= 2 ? rawPoints : activePts,
@@ -280,7 +285,7 @@ export function sanitizeSnapshot(snap) {
         name: typeof so.name === 'string' && so.name ? so.name : so.id,
         visible: so.visible !== false,
         kind: typeof so.kind === 'string' ? so.kind : 'solid',
-        meta: so.meta && typeof so.meta === 'object' ? so.meta : {},
+        meta: so.meta && typeof so.meta === 'object' ? structuredClone(so.meta) : {},
         position: pos,
         rotation: rot,
         scale: scl,
@@ -356,8 +361,10 @@ export class AppState {
     return this.dirtyVersion !== this.lastAutosavedVersion;
   }
 
-  markAutosaved() {
-    this.lastAutosavedVersion = this.dirtyVersion;
+  markAutosaved(savedVersion = this.dirtyVersion) {
+    if (savedVersion > this.lastAutosavedVersion) {
+      this.lastAutosavedVersion = savedVersion;
+    }
   }
 
   onChange(fn) {

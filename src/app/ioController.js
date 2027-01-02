@@ -22,6 +22,10 @@ export class IOController {
 
   async loadProjectFile(file) {
     try {
+      if (file && typeof file.size === 'number' && file.size > 20 * 1024 * 1024) {
+        this.app.ui.showToast('Project file exceeds 20 MB tablet safety limit.', 4000);
+        return false;
+      }
       const text = await file.text();
       const data = JSON.parse(text);
       if (!data || typeof data !== 'object' || (!Array.isArray(data.sketches) && !Array.isArray(data.solids))) {
@@ -30,12 +34,14 @@ export class IOController {
       }
       const clean = sanitizeSnapshot(data);
       if (!clean.valid && (data.sketches?.length > 0 || data.solids?.length > 0)) {
+        for (const s of clean.solids) s.geometry?.dispose?.();
         this.app.ui.showToast('Invalid project file — current scene was kept unchanged.', 4000);
         return false;
       }
-      this.app.loadSnapshot(data);
+      this.app.loadSnapshot(data, clean);
       this.app.state.pushHistory();
-      this.app.autosave?.flush?.();
+      this.app.scheduleAutosave();
+      await this.app.autosave?.flush?.();
       this.app.ui.showToast(`Opened ${file.name}`);
       return true;
     } catch {

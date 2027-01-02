@@ -121,6 +121,8 @@ class SketchCADApp {
     this.inputRouter = new InputRouter(liveCanvas, this.sceneMgr.camera, this.sceneMgr.controls, this.sceneMgr.workplane, {
       getState: () => this.state,
       getSolidMeshes: () => this.sceneMgr.getVisibleSolidMeshes(),
+      getCanvasRect: () => this.sceneMgr.getCanvasRect(),
+      isTransformDragging: () => this.sceneMgr.isTransformDragging(),
       onHandlePointerDown: (ndc) => {
         // In Cut pen mode (when not adjusting an active Cut session), let strokes draw freely over solid centers
         if (this.state.tool === 'sketch' && this.state.penMode === 'cut' && !this.liveBoolSession) {
@@ -130,6 +132,7 @@ class SketchCADApp {
       },
       onHandlePointerMove: (ndc) => this.sceneMgr.pushPull.onPointerMove(ndc),
       onHandlePointerUp: () => this.sceneMgr.pushPull.onPointerUp(),
+      onHandlePointerCancel: () => this.sceneMgr.pushPull.cancelDrag(),
       onSurfaceLockChange: (locked) => {
         this.ui.syncHeader(this.state, this.sceneMgr.workplane.getActivePlane().label, locked);
       },
@@ -151,7 +154,8 @@ class SketchCADApp {
           liveCanvas,
           this.state.sketches,
           this.sceneMgr.getVisibleSolidMeshes(),
-          raycaster
+          raycaster,
+          this.sceneMgr.getCanvasRect()
         ),
       clearSnapIndicator: () => this.sceneMgr.snapMgr.clear(),
       onHoverPoint: (worldPt, planeNormal, opts) => {
@@ -188,7 +192,7 @@ class SketchCADApp {
       onStrokeUpdate: (pts2D, plane, clientX, clientY, customLabel = null, snappedHighlight = false) => {
         this.sceneMgr.updateLiveStroke(pts2D, plane, this.state.mirror.x, snappedHighlight);
         if (typeof clientX === 'number') {
-          this.sceneMgr.liveDim.updateCursor(pts2D, clientX, clientY, customLabel);
+          this.sceneMgr.liveDim.updateCursor(pts2D, clientX, clientY, customLabel, this.sceneMgr.getCanvasRect());
         }
       },
       onQuickShapeSnap: (snapped) => {
@@ -276,9 +280,12 @@ class SketchCADApp {
     requestPersistentStorage();
     this.autosave = new AutosaveManager({
       delayMs: 800,
-      onSaved: (ts) => {
-        this.state.markAutosaved();
+      onSaved: (ts, savedVersion) => {
+        this.state.markAutosaved(savedVersion);
         this.ui.updateAutosaveStatus(ts);
+        if (this.state.needsAutosave()) {
+          this.scheduleAutosave();
+        }
       },
     });
 
@@ -386,15 +393,26 @@ class SketchCADApp {
 
   scheduleAutosave() {
     if (!this.autosave || !this.state.needsAutosave()) return;
-    this.autosave.schedule(() => this.getAutosavePayload());
+    this.autosave.schedule(
+      () => this.getAutosavePayload(),
+      () => this.state.dirtyVersion
+    );
   }
 
-  async resetNewScene() {
+  cancelTransientSessions(restoreSliceTargetVisibility = false) {
     if (this.liveBoolSession) {
       this.liveBoolSession.hostBaseGeo?.dispose();
+      this.liveBoolSession.hostPartnerBaseGeo?.dispose();
       this.liveBoolSession = null;
       this.syncBooleanModeBar();
     }
+    this.refSlice?.cancelPendingSliceSilent?.(restoreSliceTargetVisibility);
+  }
+
+  async resetNewScene() {
+    this.inputRouter?.cancelStroke?.();
+    this.sceneMgr?.pushPull?.cancelDrag?.();
+    this.cancelTransientSessions(false);
     for (const s of this.state.solids.values()) s.geometry.dispose();
     this.state.sketches.clear();
     this.state.solids.clear();
@@ -693,6 +711,7 @@ class SketchCADApp {
   }
 
   setDrawShape(shape) {
+    this.inputRouter?.cancelStroke?.();
     this.inputRouter?.clearLinePolygon?.();
     this.state.drawShape = ['freehand', 'rect', 'circle', 'line'].includes(shape) ? shape : 'freehand';
     this.state.tool = 'sketch';
@@ -763,6 +782,7 @@ class SketchCADApp {
   }
 
   setPenMode(mode) {
+    this.inputRouter?.cancelStroke?.();
     this.state.penMode = ['solid', 'ribbon', 'cut', 'wire'].includes(mode) ? mode : 'solid';
     this.state.tool = 'sketch';
     this.refreshUI();
@@ -820,10 +840,26 @@ class SketchCADApp {
     const bakedBase = host.geometry.clone();
     bakedBase.applyMatrix4(matHost);
 
+    // Capture linked Mirror X partner base geometry for atomic mirrored Live Boolean operations
+    const hostPartner = this.getActiveMirrorPartner(host);
+    let hostPartnerBaseGeo = null;
+    if (hostPartner && hostPartner.visible) {
+      const matHP = new THREE.Matrix4().compose(
+        hostPartner.position,
+        new THREE.Quaternion().setFromEuler(hostPartner.rotation),
+        hostPartner.scale
+      );
+      hostPartnerBaseGeo = hostPartner.geometry.clone();
+      hostPartnerBaseGeo.applyMatrix4(matHP);
+    }
+
     this.liveBoolSession = {
       hostId: host.id,
       hostBaseGeo: bakedBase,
+      hostPartnerId: hostPartner?.visible ? hostPartner.id : null,
+      hostPartnerBaseGeo,
       childId: null,
+      childPartnerId: null,
       points2D: pts2D.map((p) => ({ x: p.x, y: p.y })),
       plane: {
         origin: plane.origin.clone(),
@@ -840,6 +876,7 @@ class SketchCADApp {
     const applied = this.applyLiveBooleanSession(initialMode);
     if (!applied) {
       this.liveBoolSession.hostBaseGeo.dispose();
+      this.liveBoolSession.hostPartnerBaseGeo?.dispose();
       this.liveBoolSession = null;
       this.syncBooleanModeBar();
       return false;
@@ -872,6 +909,51 @@ class SketchCADApp {
       return false;
     }
 
+    // Atomic Mirror X partner evaluation when Mirror X is active & host has a linked partner
+    const hostPartner = this.state.mirror?.x && sess.hostPartnerId
+      ? this.state.solids.get(sess.hostPartnerId)
+      : null;
+    let partnerMergedGeo = null;
+    let partnerChildGeo = null;
+    if (hostPartner && sess.hostPartnerBaseGeo) {
+      if (targetMode === 'separate') {
+        partnerChildGeo = createMirroredGeometry(res.childGeo, { x: true, y: false, z: false });
+      } else {
+        const normal = sess.plane.normal.clone().normalize();
+        const isCut = targetMode === 'cut';
+        const offset = 0.15;
+        const modPlane = {
+          origin: sess.plane.origin.clone().addScaledVector(normal, isCut ? offset : -offset),
+          uAxis: sess.plane.uAxis.clone().normalize(),
+          vAxis: sess.plane.vAxis.clone().normalize(),
+          normal,
+        };
+        const rawToolGeo = createExtrudeGeometry(sess.points2D, modPlane, {
+          height: isCut ? -(Math.max(0.5, Math.abs(sess.cutDepth)) + offset) : Math.max(0.5, Math.abs(sess.height)) + offset,
+          bevel: 0,
+        });
+        const mirroredToolGeo = createMirroredGeometry(rawToolGeo, { x: true, y: false, z: false });
+        rawToolGeo.dispose();
+        try {
+          partnerMergedGeo = performBoolean(sess.hostPartnerBaseGeo, null, mirroredToolGeo, null, isCut ? 'subtract' : 'union');
+          const pCheck = analyzeManifold(partnerMergedGeo);
+          if (!pCheck.isWatertight) {
+            partnerMergedGeo.dispose();
+            res.mergedGeo?.dispose();
+            this.ui.showToast('Operation created open edges on the mirrored partner and was reverted to keep your model printable.', 4500);
+            return false;
+          }
+        } catch (err) {
+          partnerMergedGeo?.dispose();
+          res.mergedGeo?.dispose();
+          this.ui.showToast(`Mirrored operation failed and was reverted: ${err.message}`, 4500);
+          return false;
+        } finally {
+          mirroredToolGeo.dispose();
+        }
+      }
+    }
+
     sess.mode = targetMode;
 
     if (targetMode === 'separate') {
@@ -882,6 +964,15 @@ class SketchCADApp {
       host.rotation.set(0, 0, 0);
       host.scale.set(1, 1, 1);
 
+      if (hostPartner && sess.hostPartnerBaseGeo) {
+        hostPartner.geometry.dispose();
+        hostPartner.geometry = sess.hostPartnerBaseGeo.clone();
+        hostPartner.position.set(0, 0, 0);
+        hostPartner.rotation.set(0, 0, 0);
+        hostPartner.scale.set(1, 1, 1);
+      }
+
+      const pairId = partnerChildGeo ? (sess.childPairId || (sess.childPairId = nextId('mpair'))) : null;
       const meta = {
         sourceType: 'autoSolid',
         height: sess.height,
@@ -889,6 +980,7 @@ class SketchCADApp {
         points2D: sess.points2D,
         plane: serializePlane(sess.plane),
         hostSolidId: host.id,
+        ...(pairId ? { mirrorPairId: pairId } : {}),
       };
       let child = sess.childId ? this.state.solids.get(sess.childId) : null;
       if (child) {
@@ -900,6 +992,21 @@ class SketchCADApp {
         this.state.solids.set(child.id, child);
         sess.childId = child.id;
       }
+
+      if (partnerChildGeo) {
+        let pChild = sess.childPartnerId ? this.state.solids.get(sess.childPartnerId) : null;
+        const pMeta = { ...structuredClone(meta), hostSolidId: hostPartner.id };
+        if (pChild) {
+          pChild.geometry.dispose();
+          pChild.geometry = partnerChildGeo;
+          pChild.meta = pMeta;
+        } else {
+          pChild = this.createSolidRecord(`${child.name} [M:X]`, 'extrude', partnerChildGeo, pMeta);
+          this.state.solids.set(pChild.id, pChild);
+          sess.childPartnerId = pChild.id;
+        }
+      }
+
       this.state.selectedIds = [child.id];
       this.refreshUI();
       this.syncBooleanModeBar();
@@ -907,17 +1014,31 @@ class SketchCADApp {
       return true;
     }
 
-    // 'add' or 'cut': remove temporary child if any, apply mergedGeo to host
+    // 'add' or 'cut': remove temporary child (+ mirrored child) if any, apply mergedGeo atomically to host (+ partner)
     if (sess.childId && this.state.solids.has(sess.childId)) {
       this.state.solids.get(sess.childId).geometry.dispose();
       this.state.solids.delete(sess.childId);
       sess.childId = null;
+    }
+    if (sess.childPartnerId && this.state.solids.has(sess.childPartnerId)) {
+      this.state.solids.get(sess.childPartnerId).geometry.dispose();
+      this.state.solids.delete(sess.childPartnerId);
+      sess.childPartnerId = null;
     }
     host.geometry.dispose();
     host.geometry = res.mergedGeo;
     host.position.set(0, 0, 0);
     host.rotation.set(0, 0, 0);
     host.scale.set(1, 1, 1);
+
+    if (hostPartner && partnerMergedGeo) {
+      hostPartner.geometry.dispose();
+      hostPartner.geometry = partnerMergedGeo;
+      hostPartner.position.set(0, 0, 0);
+      hostPartner.rotation.set(0, 0, 0);
+      hostPartner.scale.set(1, 1, 1);
+    }
+
     this.state.selectedIds = [host.id];
     this.refreshUI();
     this.syncBooleanModeBar();
@@ -943,6 +1064,7 @@ class SketchCADApp {
   commitLiveBooleanSession() {
     if (!this.liveBoolSession) return;
     this.liveBoolSession.hostBaseGeo?.dispose();
+    this.liveBoolSession.hostPartnerBaseGeo?.dispose();
     this.liveBoolSession = null;
     this.syncBooleanModeBar();
     this.state.pushHistory();
@@ -973,56 +1095,63 @@ class SketchCADApp {
     const hostId = solid.meta.hostSolidId;
     const host = hostId ? this.state.solids.get(hostId) : null;
 
-    // Push negative into host solid -> CSG Subtract cutout!
+    // Push negative into host solid -> CSG Subtract cutout (atomic with linked Mirror X partner)
     if (h < 0 && host && host.id !== solid.id && host.visible) {
+      let cutterGeo = null;
+      let resultGeo = null;
+      let partnerRes = null;
       try {
-        const cutterGeo = createExtrudeGeometry(solid.meta.points2D, plane, { height: h, bevel: 0 });
+        cutterGeo = createExtrudeGeometry(solid.meta.points2D, plane, { height: h, bevel: 0 });
         const matHost = new THREE.Matrix4().compose(
           host.position,
           new THREE.Quaternion().setFromEuler(host.rotation),
           host.scale
         );
-        const resultGeo = performBoolean(host.geometry, matHost, cutterGeo, null, 'subtract');
+        resultGeo = performBoolean(host.geometry, matHost, cutterGeo, null, 'subtract');
         const check = analyzeManifold(resultGeo);
-        cutterGeo.dispose();
-        if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+        if (!check.isWatertight) {
           resultGeo.dispose();
           this.ui.showToast('Operation created open edges and was reverted to keep your model printable. Try a slightly different cut angle or overlap.', 4500);
           return;
         }
-        host.geometry.dispose();
-        host.geometry = resultGeo;
-        host.position.set(0, 0, 0);
-        host.rotation.set(0, 0, 0);
-        host.scale.set(1, 1, 1);
 
-        // Full-Operation Mirror Sync for negative Push/Pull CSG cut
         const hostPartner = this.getActiveMirrorPartner(host);
         if (hostPartner && hostPartner.visible) {
-          const mirrorCutter = createMirroredGeometry(
-            createExtrudeGeometry(solid.meta.points2D, plane, { height: h, bevel: 0 }),
-            { x: true, y: false, z: false }
-          );
+          const mirrorCutter = createMirroredGeometry(cutterGeo, { x: true, y: false, z: false });
           try {
             const matHP = new THREE.Matrix4().compose(
               hostPartner.position,
               new THREE.Quaternion().setFromEuler(hostPartner.rotation),
               hostPartner.scale
             );
-            const partnerRes = performBoolean(hostPartner.geometry, matHP, mirrorCutter, null, 'subtract');
+            partnerRes = performBoolean(hostPartner.geometry, matHP, mirrorCutter, null, 'subtract');
             const pCheck = analyzeManifold(partnerRes);
-            if (pCheck.openEdges === 0 && pCheck.nonManifoldEdges === 0) {
-              hostPartner.geometry.dispose();
-              hostPartner.geometry = partnerRes;
-              hostPartner.position.set(0, 0, 0);
-              hostPartner.rotation.set(0, 0, 0);
-              hostPartner.scale.set(1, 1, 1);
-            } else {
+            if (!pCheck.isWatertight) {
               partnerRes.dispose();
+              resultGeo.dispose();
+              this.ui.showToast('Operation created open edges on the mirrored partner and was reverted to keep your model printable.', 4500);
+              return;
             }
           } finally {
             mirrorCutter.dispose();
           }
+        }
+
+        // Both primary and optional partner succeeded -> commit atomically
+        host.geometry.dispose();
+        host.geometry = resultGeo;
+        host.position.set(0, 0, 0);
+        host.rotation.set(0, 0, 0);
+        host.scale.set(1, 1, 1);
+        resultGeo = null;
+
+        if (hostPartner && partnerRes) {
+          hostPartner.geometry.dispose();
+          hostPartner.geometry = partnerRes;
+          hostPartner.position.set(0, 0, 0);
+          hostPartner.rotation.set(0, 0, 0);
+          hostPartner.scale.set(1, 1, 1);
+          partnerRes = null;
         }
 
         const solidPartner = this.getActiveMirrorPartner(solid);
@@ -1038,7 +1167,11 @@ class SketchCADApp {
         this.refreshUI();
         this.ui.showToast(`Cut applied (${h} mm).`);
       } catch (err) {
+        resultGeo?.dispose();
+        partnerRes?.dispose();
         this.ui.showToast(`Cut failed: ${err.message}`);
+      } finally {
+        cutterGeo?.dispose();
       }
       return;
     }
@@ -1164,15 +1297,23 @@ class SketchCADApp {
 
     if (combos.length > 0 && this.state.mirror.merge) {
       let merged = geometry;
-      for (const c of combos) {
-        const mirrorGeo = createMirroredGeometry(geometry, c);
-        try {
-          const next = performBoolean(merged, null, mirrorGeo, null, 'union');
-          if (merged !== geometry) merged.dispose();
-          merged = next;
-        } finally {
-          mirrorGeo.dispose();
+      try {
+        for (const c of combos) {
+          const mirrorGeo = createMirroredGeometry(geometry, c);
+          try {
+            const next = performBoolean(merged, null, mirrorGeo, null, 'union');
+            if (merged !== geometry) merged.dispose();
+            merged = next;
+          } finally {
+            mirrorGeo.dispose();
+          }
         }
+      } catch (err) {
+        if (merged !== geometry) merged.dispose();
+        throw err;
+      }
+      if (merged !== geometry) {
+        geometry.dispose();
       }
       const solid = this.createSolidRecord(name, kind, merged, meta);
       this.state.solids.set(solid.id, solid);
@@ -1229,24 +1370,66 @@ class SketchCADApp {
       if ((op === 'union' || op === 'subtract') && this.state.solids.size > 0) {
         const target = Array.from(this.state.solids.values()).find((s) => s.visible);
         if (target) {
-          const matA = new THREE.Matrix4().compose(
-            target.position,
-            new THREE.Quaternion().setFromEuler(target.rotation),
-            target.scale
-          );
-          const resultGeo = performBoolean(target.geometry, matA, geo, null, op);
-          const check = analyzeManifold(resultGeo);
-          geo.dispose();
-          if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
-            resultGeo.dispose();
-            this.ui.showToast('Operation created open edges and was reverted to keep your model printable. Try a slightly different cut angle or overlap.', 4500);
-            return;
+          let resultGeo = null;
+          let partnerRes = null;
+          try {
+            const matA = new THREE.Matrix4().compose(
+              target.position,
+              new THREE.Quaternion().setFromEuler(target.rotation),
+              target.scale
+            );
+            resultGeo = performBoolean(target.geometry, matA, geo, null, op);
+            const check = analyzeManifold(resultGeo);
+            if (!check.isWatertight) {
+              resultGeo.dispose();
+              this.ui.showToast('Operation created open edges and was reverted to keep your model printable. Try a slightly different cut angle or overlap.', 4500);
+              return;
+            }
+
+            const targetPartner = this.getActiveMirrorPartner(target);
+            if (targetPartner && targetPartner.visible) {
+              const mirroredGeo = createMirroredGeometry(geo, { x: true, y: false, z: false });
+              try {
+                const matTP = new THREE.Matrix4().compose(
+                  targetPartner.position,
+                  new THREE.Quaternion().setFromEuler(targetPartner.rotation),
+                  targetPartner.scale
+                );
+                partnerRes = performBoolean(targetPartner.geometry, matTP, mirroredGeo, null, op);
+                const pCheck = analyzeManifold(partnerRes);
+                if (!pCheck.isWatertight) {
+                  partnerRes.dispose();
+                  resultGeo.dispose();
+                  this.ui.showToast('Operation created open edges on the mirrored partner and was reverted to keep your model printable.', 4500);
+                  return;
+                }
+              } finally {
+                mirroredGeo.dispose();
+              }
+            }
+
+            target.geometry.dispose();
+            target.geometry = resultGeo;
+            target.position.set(0, 0, 0);
+            target.rotation.set(0, 0, 0);
+            target.scale.set(1, 1, 1);
+            resultGeo = null;
+
+            if (targetPartner && partnerRes) {
+              targetPartner.geometry.dispose();
+              targetPartner.geometry = partnerRes;
+              targetPartner.position.set(0, 0, 0);
+              targetPartner.rotation.set(0, 0, 0);
+              targetPartner.scale.set(1, 1, 1);
+              partnerRes = null;
+            }
+          } catch (err) {
+            resultGeo?.dispose();
+            partnerRes?.dispose();
+            throw err;
+          } finally {
+            geo.dispose();
           }
-          target.geometry.dispose();
-          target.geometry = resultGeo;
-          target.position.set(0, 0, 0);
-          target.rotation.set(0, 0, 0);
-          target.scale.set(1, 1, 1);
           this.state.selectedIds = [target.id];
           this.state.pushHistory();
           this.refreshUI();
@@ -1315,59 +1498,80 @@ class SketchCADApp {
       this.ui.showToast('Select exactly 2 solids for Boolean operation.');
       return;
     }
+    let resultGeo = null;
+    let partnerRes = null;
     try {
       const [a, b] = solids;
       const matA = new THREE.Matrix4().compose(a.position, new THREE.Quaternion().setFromEuler(a.rotation), a.scale);
       const matB = new THREE.Matrix4().compose(b.position, new THREE.Quaternion().setFromEuler(b.rotation), b.scale);
-      const resultGeo = performBoolean(a.geometry, matA, b.geometry, matB, operation);
+      resultGeo = performBoolean(a.geometry, matA, b.geometry, matB, operation);
       const check = analyzeManifold(resultGeo);
-      if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+      if (!check.isWatertight) {
         resultGeo.dispose();
         this.ui.showToast('Operation created open edges and was reverted to keep your model printable. Try a slightly different cut angle or overlap.', 4500);
         return;
       }
-      a.geometry.dispose();
-      b.geometry.dispose();
-      this.state.solids.delete(a.id);
-      this.state.solids.delete(b.id);
 
-      // Symmetrically mirror subtract cut onto host's linked mirror partner if active
+      // Compute mirrored partner CSG BEFORE disposing `a` or `b` (atomic rollback if partner fails)
       const aPartner = this.getActiveMirrorPartner(a);
-      if (operation === 'subtract' && aPartner && aPartner.id !== b.id && aPartner.visible) {
+      const bPartner = this.getActiveMirrorPartner(b);
+      let preservePairId = null;
+      if ((operation === 'subtract' || operation === 'union') && aPartner && aPartner.id !== b.id && aPartner.visible) {
         const bWorld = b.geometry.clone();
         bWorld.applyMatrix4(matB);
         const mirrorCutter = createMirroredGeometry(bWorld, { x: true, y: false, z: false });
         bWorld.dispose();
         try {
           const matAP = new THREE.Matrix4().compose(aPartner.position, new THREE.Quaternion().setFromEuler(aPartner.rotation), aPartner.scale);
-          const pRes = performBoolean(aPartner.geometry, matAP, mirrorCutter, null, 'subtract');
-          const pCheck = analyzeManifold(pRes);
-          if (pCheck.openEdges === 0 && pCheck.nonManifoldEdges === 0) {
-            aPartner.geometry.dispose();
-            aPartner.geometry = pRes;
-            aPartner.position.set(0, 0, 0);
-            aPartner.rotation.set(0, 0, 0);
-            aPartner.scale.set(1, 1, 1);
-          } else {
-            pRes.dispose();
+          partnerRes = performBoolean(aPartner.geometry, matAP, mirrorCutter, null, operation);
+          const pCheck = analyzeManifold(partnerRes);
+          if (!pCheck.isWatertight) {
+            partnerRes.dispose();
+            resultGeo.dispose();
+            this.ui.showToast('Operation created open edges on the mirrored partner and was reverted to keep your model printable.', 4500);
+            return;
           }
+          preservePairId = a.meta?.mirrorPairId || null;
         } finally {
           mirrorCutter.dispose();
         }
       }
 
+      // Commit primary and partner atomically
+      a.geometry.dispose();
+      b.geometry.dispose();
+      this.state.solids.delete(a.id);
+      this.state.solids.delete(b.id);
+      if (bPartner && bPartner.id !== a.id && bPartner.id !== aPartner?.id) {
+        bPartner.geometry.dispose();
+        this.state.solids.delete(bPartner.id);
+      }
+
+      if (aPartner && partnerRes) {
+        aPartner.geometry.dispose();
+        aPartner.geometry = partnerRes;
+        aPartner.position.set(0, 0, 0);
+        aPartner.rotation.set(0, 0, 0);
+        aPartner.scale.set(1, 1, 1);
+        partnerRes = null;
+      }
+
+      const outMeta = preservePairId ? { operation, mirrorPairId: preservePairId } : { operation };
       const out = this.createSolidRecord(
         `${operation === 'union' ? 'Union' : 'Cut'} ${this.state.solids.size + 1}`,
         'boolean',
         resultGeo,
-        { operation }
+        outMeta
       );
+      resultGeo = null;
       this.state.solids.set(out.id, out);
       this.state.selectedIds = [out.id];
       this.state.pushHistory();
       this.refreshUI();
       this.ui.showToast(`Boolean ${operation} completed.`);
     } catch (err) {
+      resultGeo?.dispose();
+      partnerRes?.dispose();
       this.ui.showToast(`Boolean failed: ${err.message}`);
     }
   }
@@ -1457,7 +1661,9 @@ class SketchCADApp {
       return copy;
     }
 
-    const copy = this.createSolidRecord(`${solid.name} Copy`, solid.kind, solid.geometry.clone(), structuredClone(solid.meta || {}));
+    const cleanMeta = structuredClone(solid.meta || {});
+    delete cleanMeta.mirrorPairId;
+    const copy = this.createSolidRecord(`${solid.name} Copy`, solid.kind, solid.geometry.clone(), cleanMeta);
     copy.position.copy(solid.position).add(new THREE.Vector3(offsetX, 0, 0));
     copy.rotation.copy(solid.rotation);
     copy.scale.copy(solid.scale);
@@ -1472,6 +1678,7 @@ class SketchCADApp {
   setTool(tool) {
     this.inputRouter?.cancelStroke?.();
     this.inputRouter?.clearLinePolygon?.();
+    this.sceneMgr?.pushPull?.cancelDrag?.();
     this.longPressMenu?.close?.();
     this.sceneMgr?.setAxisGuide?.(null, null, null);
     if (tool === 'tube') {
@@ -1571,7 +1778,7 @@ class SketchCADApp {
     try {
       const geo = createShellGeometry(solid.geometry, { wallThicknessMm, openFace });
       const check = analyzeManifold(geo);
-      if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+      if (!check.isWatertight) {
         geo.dispose();
         this.ui.showToast('Operation created open edges and was reverted to keep your model printable. Try a thinner wall.', 4500);
         return;
@@ -1614,6 +1821,7 @@ class SketchCADApp {
     const pt = this.sceneMgr.pickMeasurePoint(ndc);
     if (!pt) return;
     const res = this.sceneMgr.measureTool.addPoint(pt);
+    this.sceneMgr.requestRender();
     if (res?.stage === 'first') {
       this.ui.showToast('Point A set. Click a second point/vertex.');
     } else if (res?.stage === 'complete') {
@@ -1737,23 +1945,20 @@ class SketchCADApp {
       return null;
     }
 
+    let resultGeo = null;
+    let partnerRes = null;
     try {
       const matA = new THREE.Matrix4().compose(target.position, new THREE.Quaternion().setFromEuler(target.rotation), target.scale);
       const matB = new THREE.Matrix4().compose(cutter.position, new THREE.Quaternion().setFromEuler(cutter.rotation), cutter.scale);
-      const resultGeo = performBoolean(target.geometry, matA, cutter.geometry, matB, 'subtract');
+      resultGeo = performBoolean(target.geometry, matA, cutter.geometry, matB, 'subtract');
       const check = analyzeManifold(resultGeo);
-      if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+      if (!check.isWatertight) {
         resultGeo.dispose();
         this.ui.showToast('Operation created open edges and was reverted to keep your model printable. Try a slightly different cut angle or overlap.', 4500);
         return null;
       }
-      target.geometry.dispose();
-      target.geometry = resultGeo;
-      target.position.set(0, 0, 0);
-      target.rotation.set(0, 0, 0);
-      target.scale.set(1, 1, 1);
 
-      // Symmetrically subtract fastener on linked mirror partner if active
+      // Compute mirrored partner cut BEFORE mutating target (atomic rollback if partner fails)
       const targetPartner = this.getActiveMirrorPartner(target);
       if (targetPartner && targetPartner.id !== cutter.id && targetPartner.visible) {
         const cutterWorld = cutter.geometry.clone();
@@ -1762,20 +1967,33 @@ class SketchCADApp {
         cutterWorld.dispose();
         try {
           const matTP = new THREE.Matrix4().compose(targetPartner.position, new THREE.Quaternion().setFromEuler(targetPartner.rotation), targetPartner.scale);
-          const pRes = performBoolean(targetPartner.geometry, matTP, mirrorCutter, null, 'subtract');
-          const pCheck = analyzeManifold(pRes);
-          if (pCheck.openEdges === 0 && pCheck.nonManifoldEdges === 0) {
-            targetPartner.geometry.dispose();
-            targetPartner.geometry = pRes;
-            targetPartner.position.set(0, 0, 0);
-            targetPartner.rotation.set(0, 0, 0);
-            targetPartner.scale.set(1, 1, 1);
-          } else {
-            pRes.dispose();
+          partnerRes = performBoolean(targetPartner.geometry, matTP, mirrorCutter, null, 'subtract');
+          const pCheck = analyzeManifold(partnerRes);
+          if (!pCheck.isWatertight) {
+            partnerRes.dispose();
+            resultGeo.dispose();
+            this.ui.showToast('Operation created open edges on the mirrored partner and was reverted to keep your model printable.', 4500);
+            return null;
           }
         } finally {
           mirrorCutter.dispose();
         }
+      }
+
+      target.geometry.dispose();
+      target.geometry = resultGeo;
+      target.position.set(0, 0, 0);
+      target.rotation.set(0, 0, 0);
+      target.scale.set(1, 1, 1);
+      resultGeo = null;
+
+      if (targetPartner && partnerRes) {
+        targetPartner.geometry.dispose();
+        targetPartner.geometry = partnerRes;
+        targetPartner.position.set(0, 0, 0);
+        targetPartner.rotation.set(0, 0, 0);
+        targetPartner.scale.set(1, 1, 1);
+        partnerRes = null;
       }
 
       cutter.geometry.dispose();
@@ -1786,6 +2004,8 @@ class SketchCADApp {
       this.ui.showToast(`Subtracted ${cutter.name} from "${target.name}".`);
       return target;
     } catch (err) {
+      resultGeo?.dispose();
+      partnerRes?.dispose();
       this.ui.showToast(`Subtract failed: ${err.message}`);
       return null;
     }
@@ -1798,6 +2018,7 @@ class SketchCADApp {
   }
 
   setPlaneMode(mode) {
+    this.inputRouter?.cancelStroke?.();
     this.state.planeMode = mode;
     this.sceneMgr.workplane.setMode(mode);
     this.refreshUI();
@@ -1895,7 +2116,7 @@ class SketchCADApp {
           nextGeo.dispose();
         }
         const check = analyzeManifold(merged);
-        if (check.openEdges > 0 || check.nonManifoldEdges > 0) {
+        if (!check.isWatertight) {
           merged.dispose();
           accGeo.dispose();
           this.ui.showToast('Merge created open edges and was reverted to keep your model printable.', 4500);
@@ -2039,7 +2260,9 @@ class SketchCADApp {
           this.state.solids.set(pCopy.id, pCopy);
           created.push(copy.id);
         } else {
-          const copy = this.createSolidRecord(`${s.name} Copy`, s.kind, s.geometry.clone(), { ...s.meta });
+          const cleanMeta = structuredClone(s.meta || {});
+          delete cleanMeta.mirrorPairId;
+          const copy = this.createSolidRecord(`${s.name} Copy`, s.kind, s.geometry.clone(), cleanMeta);
           copy.position.copy(s.position).add(new THREE.Vector3(16, 0, 16));
           copy.rotation.copy(s.rotation);
           copy.scale.copy(s.scale);
@@ -2082,6 +2305,14 @@ class SketchCADApp {
         if (partner) toDelete.add(partner.id);
       }
     }
+    if (
+      this.liveBoolSession &&
+      (toDelete.has(this.liveBoolSession.hostId) ||
+        toDelete.has(this.liveBoolSession.childId) ||
+        toDelete.has(this.liveBoolSession.hostPartnerId))
+    ) {
+      this.cancelTransientSessions(false);
+    }
     for (const id of toDelete) {
       if (this.state.sketches.delete(id)) count++;
       if (this.state.solids.has(id)) {
@@ -2121,8 +2352,12 @@ class SketchCADApp {
     this.updateMetrics();
   }
 
-  loadSnapshot(snap) {
-    const clean = sanitizeSnapshot(snap);
+  loadSnapshot(snap, preSanitized = null) {
+    this.inputRouter?.cancelStroke?.();
+    this.sceneMgr?.pushPull?.cancelDrag?.();
+    this.cancelTransientSessions(false);
+
+    const clean = preSanitized || sanitizeSnapshot(snap);
     if (!clean.valid && (!Array.isArray(snap?.sketches) || !Array.isArray(snap?.solids))) {
       return clean;
     }
@@ -2163,6 +2398,8 @@ class SketchCADApp {
   }
 
   undo() {
+    this.inputRouter?.cancelStroke?.();
+    this.sceneMgr?.pushPull?.cancelDrag?.();
     const snap = this.state.undoSnapshot();
     if (snap) {
       this.state.markDirty();
@@ -2172,6 +2409,8 @@ class SketchCADApp {
   }
 
   redo() {
+    this.inputRouter?.cancelStroke?.();
+    this.sceneMgr?.pushPull?.cancelDrag?.();
     const snap = this.state.redoSnapshot();
     if (snap) {
       this.state.markDirty();
@@ -2181,6 +2420,9 @@ class SketchCADApp {
   }
 
   loadTemplate(name, toast = true) {
+    this.inputRouter?.cancelStroke?.();
+    this.sceneMgr?.pushPull?.cancelDrag?.();
+    this.cancelTransientSessions(false);
     for (const s of this.state.solids.values()) s.geometry.dispose();
     this.state.sketches.clear();
     this.state.solids.clear();

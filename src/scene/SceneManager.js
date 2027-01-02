@@ -173,19 +173,25 @@ export class SceneManager {
     }
     this.renderer.setSize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight, false);
 
-    // Cleanly dispose GPU resources on reload/close WITHOUT artificial forceContextLoss()
-    // (mobile/tablet browsers may treat repeated forceContextLoss as a GPU crash and block WebGL)
-    this.handleUnload = () => {
+    // Cleanly dispose GPU resources only on non-bfcache page destruction (never on bfcache/beforeunload)
+    this.handleUnload = (e) => {
+      if (e && e.persisted) return;
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
       try {
         this.renderer.dispose();
       } catch {}
     };
     window.addEventListener('pagehide', this.handleUnload);
-    window.addEventListener('beforeunload', this.handleUnload);
     this.contextLost = false;
     this.needsRender = true;
     this.isDrawingStroke = false;
     this.rafId = null;
+    this._inAnimate = false;
+    this._animateCount = 0;
+    this.canvasRect = null;
     this.animate = this.animate.bind(this);
 
     this.handleContextLost = (e) => {
@@ -265,6 +271,18 @@ export class SceneManager {
       this.requestRender();
     });
 
+    // Guard TransformControls against tablet pointercancel (Three.js does not listen for pointercancel)
+    this.handleTransformPointerCancel = () => {
+      if (this.transformControls?.dragging) {
+        try {
+          this.transformControls.pointerUp(null);
+        } catch {}
+        this.controls.enabled = true;
+        this.requestRender();
+      }
+    };
+    canvas.addEventListener('pointercancel', this.handleTransformPointerCancel);
+
     this.workplane = new WorkplaneManager(this.scene);
     this.pushPull = new PushPullGizmo(this.scene, this.camera, canvas, {
       onCommit: (sketch, height) => this.cb.onPushPullCommit?.(sketch, height),
@@ -272,6 +290,7 @@ export class SceneManager {
       onSolidThicknessCommit: (solid, height) => this.cb.onSolidThicknessCommit?.(solid, height),
       onRibbonDimsCommit: (solid, w, t) => this.cb.onRibbonDimsCommit?.(solid, w, t),
       onLiveSessionDepthCommit: (val) => this.cb.onLiveSessionDepthCommit?.(val),
+      onPreviewChange: () => this.requestRender(),
     });
     this.measureTool = new MeasureTool(this.scene, this.camera, document.getElementById('measure-label'));
     this.liveDim = new LiveDimensionOverlay(this.camera, canvas, {
@@ -382,6 +401,27 @@ export class SceneManager {
     this.mirrorPlanes.z.visible = Boolean(mirror.z);
   }
 
+  getCanvasRect() {
+    if (!this.canvasRect && this.canvas) {
+      this.canvasRect = this.canvas.getBoundingClientRect();
+    }
+    return this.canvasRect;
+  }
+
+  isTransformDragging() {
+    return Boolean(this.transformControls?.dragging || this.transformControls?.axis);
+  }
+
+  safeDetachTransformControls() {
+    if (this.transformControls?.dragging) {
+      try {
+        this.transformControls.pointerUp(null);
+      } catch {}
+      this.controls.enabled = true;
+    }
+    this.transformControls.detach();
+  }
+
   resize() {
     const parent = this.canvas.parentElement;
     const width = parent ? parent.clientWidth : window.innerWidth;
@@ -390,13 +430,14 @@ export class SceneManager {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);
+    this.canvasRect = this.canvas.getBoundingClientRect();
     this.requestRender();
   }
 
   requestRender() {
     if (this.contextLost) return;
     this.needsRender = true;
-    if (!this.rafId) {
+    if (!this._inAnimate && !this.rafId) {
       this.rafId = requestAnimationFrame(this.animate);
     }
   }
@@ -595,48 +636,54 @@ export class SceneManager {
   animate() {
     this.rafId = null;
     if (this.contextLost) return;
+    this._inAnimate = true;
+    this._animateCount++;
 
     let keepGoing = false;
-    if (this.cameraAnim) {
-      const a = this.cameraAnim;
-      const t = Math.min(1, (performance.now() - a.startTime) / a.durationMs);
-      const ease = 1 - Math.pow(1 - t, 3);
-      this.camera.position.lerpVectors(a.fromPos, a.toPos, ease);
-      this.controls.target.lerpVectors(a.fromTarget, a.toTarget, ease);
-      this.camera.up.lerpVectors(a.fromUp, a.toUp, ease).normalize();
-      if (t >= 1) this.cameraAnim = null;
-      else keepGoing = true;
-      this.needsRender = true;
+    try {
+      if (this.cameraAnim) {
+        const a = this.cameraAnim;
+        const t = Math.min(1, (performance.now() - a.startTime) / a.durationMs);
+        const ease = 1 - Math.pow(1 - t, 3);
+        this.camera.position.lerpVectors(a.fromPos, a.toPos, ease);
+        this.controls.target.lerpVectors(a.fromTarget, a.toTarget, ease);
+        this.camera.up.lerpVectors(a.fromUp, a.toUp, ease).normalize();
+        if (t >= 1) this.cameraAnim = null;
+        else keepGoing = true;
+        this.needsRender = true;
+      }
+
+      // Check damping motion (re-entrant 'change' -> requestRender is coalesced via _inAnimate)
+      const prevCamPos = this._prevCamPos || (this._prevCamPos = this.camera.position.clone());
+      const prevTarget = this._prevTarget || (this._prevTarget = this.controls.target.clone());
+      this.controls.update();
+      if (prevCamPos.distanceToSquared(this.camera.position) > 1e-6 || prevTarget.distanceToSquared(this.controls.target) > 1e-6) {
+        prevCamPos.copy(this.camera.position);
+        prevTarget.copy(this.controls.target);
+        this.needsRender = true;
+        keepGoing = true;
+      }
+
+      // Auto-Plane updates only when NOT actively drawing a stroke
+      if (!this.isDrawingStroke && this.workplane.updateFromCamera(this.camera)) {
+        this.cb.onWorkplaneChange?.(this.workplane.getActivePlane().label);
+        this.needsRender = true;
+      }
+
+      if (this.needsRender) {
+        this.needsRender = false;
+        this.measureTool.updateLabelPosition(this.canvas);
+        this.liveDim.updatePosition();
+        this.reticle.updateLabelPosition();
+        this.pushPull.updateBadgePosition?.();
+        this.viewCube?.syncFromCamera(this.camera);
+        this.renderer.render(this.scene, this.camera);
+      }
+    } finally {
+      this._inAnimate = false;
     }
 
-    // Check damping motion
-    const prevCamPos = this._prevCamPos || (this._prevCamPos = this.camera.position.clone());
-    const prevTarget = this._prevTarget || (this._prevTarget = this.controls.target.clone());
-    this.controls.update();
-    if (prevCamPos.distanceToSquared(this.camera.position) > 1e-6 || prevTarget.distanceToSquared(this.controls.target) > 1e-6) {
-      prevCamPos.copy(this.camera.position);
-      prevTarget.copy(this.controls.target);
-      this.needsRender = true;
-      keepGoing = true;
-    }
-
-    // Auto-Plane updates only when NOT actively drawing a stroke
-    if (!this.isDrawingStroke && this.workplane.updateFromCamera(this.camera)) {
-      this.cb.onWorkplaneChange?.(this.workplane.getActivePlane().label);
-      this.needsRender = true;
-    }
-
-    if (this.needsRender) {
-      this.needsRender = false;
-      this.measureTool.updateLabelPosition(this.canvas);
-      this.liveDim.updatePosition();
-      this.reticle.updateLabelPosition();
-      this.pushPull.updateBadgePosition?.();
-      this.viewCube?.syncFromCamera(this.camera);
-      this.renderer.render(this.scene, this.camera);
-    }
-
-    if (keepGoing) {
+    if ((keepGoing || this.needsRender) && !this.rafId) {
       this.rafId = requestAnimationFrame(this.animate);
     }
   }
@@ -678,11 +725,17 @@ export class SceneManager {
     const count = Math.min(points2D.length, this.previewMaxPoints);
     const posAttr = this.previewLine.geometry.getAttribute('position');
     const mirrorAttr = this.previewMirrorLine.geometry.getAttribute('position');
+    const o = plane.origin;
+    const u = plane.uAxis;
+    const v = plane.vAxis;
     for (let i = 0; i < count; i++) {
-      const p = plane2DTo3D(points2D[i], plane);
-      posAttr.setXYZ(i, p.x, p.y, p.z);
+      const pt = points2D[i];
+      const px = o.x + u.x * pt.x + v.x * pt.y;
+      const py = o.y + u.y * pt.x + v.y * pt.y;
+      const pz = o.z + u.z * pt.x + v.z * pt.y;
+      posAttr.setXYZ(i, px, py, pz);
       if (mirrorX) {
-        mirrorAttr.setXYZ(i, -p.x, p.y, p.z);
+        mirrorAttr.setXYZ(i, -px, py, pz);
       }
     }
     posAttr.needsUpdate = true;
@@ -847,10 +900,10 @@ export class SceneManager {
         this.transformControls.setMode(transformMode);
         this.transformControls.attach(target);
       } else {
-        this.transformControls.detach();
+        this.safeDetachTransformControls();
       }
     } else {
-      this.transformControls.detach();
+      this.safeDetachTransformControls();
     }
     this.requestRender();
   }
@@ -1032,7 +1085,7 @@ export class SceneManager {
   dispose() {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('pagehide', this.handleUnload);
-    window.removeEventListener('beforeunload', this.handleUnload);
+    this.canvas.removeEventListener('pointercancel', this.handleTransformPointerCancel);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.previewLine?.geometry?.dispose();

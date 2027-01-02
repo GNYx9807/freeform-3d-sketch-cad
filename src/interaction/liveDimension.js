@@ -28,14 +28,14 @@ export class LiveDimensionOverlay {
     }
   }
 
-  updateCursor(points2D, clientX, clientY, customLabel = null) {
+  updateCursor(points2D, clientX, clientY, customLabel = null, cachedRect = null) {
     if (!this.cursorEl) return;
     if (!customLabel && (!points2D || points2D.length < 2)) {
       this.hideCursor();
       return;
     }
     const label = customLabel || computeStrokeLiveMetrics(points2D).label;
-    const rect = this.canvas.getBoundingClientRect();
+    const rect = cachedRect || this.canvas.getBoundingClientRect();
     const x = Math.min(rect.width - 110, Math.max(10, clientX - rect.left + 16));
     const y = Math.max(10, clientY - rect.top - 28);
     this.cursorEl.textContent = label;
