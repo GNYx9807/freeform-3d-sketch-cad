@@ -128,7 +128,13 @@ export function serializeGeometryBinary(geo) {
   const posVersion = pos.version ?? 0;
   const idxVersion = idx ? (idx.version ?? 0) : -1;
   const cached = geomBinarySnapshotCache.get(geo);
-  if (cached && cached.posVersion === posVersion && cached.idxVersion === idxVersion) {
+  if (
+    cached &&
+    cached.posAttr === pos &&
+    cached.idxAttr === idx &&
+    cached.posVersion === posVersion &&
+    cached.idxVersion === idxVersion
+  ) {
     return cached.snapshot;
   }
 
@@ -139,7 +145,7 @@ export function serializeGeometryBinary(geo) {
   }
   const idxCopy = idx && idx.array ? idx.array.slice() : null;
   const snapshot = Object.freeze({ position: posCopy, index: idxCopy });
-  geomBinarySnapshotCache.set(geo, { posVersion, idxVersion, snapshot });
+  geomBinarySnapshotCache.set(geo, { posAttr: pos, idxAttr: idx, posVersion, idxVersion, snapshot });
   return snapshot;
 }
 

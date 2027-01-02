@@ -930,20 +930,33 @@ function segmentsIntersect2D(a, b, c, d, eps = 1e-6) {
  */
 export function hasSelfIntersection2D(points2D, closed = true) {
   if (!points2D || points2D.length < 4) return false;
-  const n = points2D.length;
-  const segCount = closed ? n : n - 1;
   const eps = 1e-4;
+  // Deduplicate consecutive coincident vertices so adjacent edges are never misclassified as non-adjacent
+  const pts = [];
+  for (let i = 0; i < points2D.length; i++) {
+    const p = points2D[i];
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    if (pts.length === 0 || dist2(pts[pts.length - 1], p) >= eps) {
+      pts.push(p);
+    }
+  }
+  if (closed && pts.length > 2 && dist2(pts[0], pts[pts.length - 1]) < eps) {
+    pts.pop();
+  }
+  const n = pts.length;
+  if (n < 4) return false;
+  const segCount = closed ? n : n - 1;
 
   for (let i = 0; i < segCount; i++) {
-    const a = points2D[i];
-    const b = points2D[(i + 1) % n];
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
     if (dist2(a, b) < eps) continue;
 
     for (let j = i + 2; j < segCount; j++) {
       // Skip wrap-around adjacent pair (last edge & first edge)
       if (closed && i === 0 && j === segCount - 1) continue;
-      const c = points2D[j];
-      const d = points2D[(j + 1) % n];
+      const c = pts[j];
+      const d = pts[(j + 1) % n];
       if (dist2(c, d) < eps) continue;
 
       if (segmentsIntersect2D(a, b, c, d, 1e-6)) {

@@ -260,7 +260,7 @@ export class FloatingNumpad {
 
   applyAndClose() {
     if (!this.activeInput || !this.state) {
-      this.close();
+      this.close(true);
       return;
     }
     const res = commitNumpadValue(this.state);
@@ -274,15 +274,21 @@ export class FloatingNumpad {
         form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
       }
     }
-    this.close();
+    this.close(!res.valid);
   }
 
-  close() {
+  close(cancelled = true) {
     if (this.el) this.el.hidden = true;
-    if (this.activeInput && document.activeElement === this.activeInput) {
-      this.activeInput.blur();
-    }
+    const inp = this.activeInput;
     this.activeInput = null;
     this.state = null;
+    if (inp) {
+      if (document.activeElement === inp) {
+        inp.blur();
+      }
+      if (cancelled) {
+        inp.dispatchEvent(new CustomEvent('numpadcancel', { bubbles: true }));
+      }
+    }
   }
 }

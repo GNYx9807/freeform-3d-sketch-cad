@@ -21,8 +21,21 @@ export class UIController {
     this.drawer = document.getElementById('inspector-drawer');
     this.contextBar = document.getElementById('context-bar');
     this.drawerPinned = false;
+    this._drawerDirty = false;
 
     this.bindStaticEvents();
+  }
+
+  isDrawerCollapsed() {
+    return Boolean(this.drawer?.classList.contains('collapsed'));
+  }
+
+  flushDrawerIfOpen() {
+    if (!this._drawerDirty || this.isDrawerCollapsed()) return;
+    this._drawerDirty = false;
+    this.app.updateMetrics?.(true);
+    this.renderOutliner(this.app.state);
+    this.renderInspector(this.app.state);
   }
 
   getFastenerConfig() {
@@ -40,6 +53,7 @@ export class UIController {
     if (show && this.drawer.classList.contains('collapsed')) {
       this.drawer.classList.remove('collapsed');
       document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'true');
+      this.flushDrawerIfOpen();
     }
   }
 
@@ -316,6 +330,7 @@ export class UIController {
       this.drawer.classList.toggle('collapsed', !isCollapsed);
       document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', String(isCollapsed));
       document.getElementById('solid-ctx-props')?.setAttribute('aria-pressed', String(isCollapsed));
+      if (isCollapsed) this.flushDrawerIfOpen();
     });
     document.getElementById('solid-ctx-delete')?.addEventListener('click', () => {
       this.app.deleteSelected();
@@ -372,6 +387,7 @@ export class UIController {
       this.drawerPinned = willOpen;
       this.drawer.classList.toggle('collapsed', !willOpen);
       e.currentTarget.setAttribute('aria-pressed', String(willOpen));
+      if (willOpen) this.flushDrawerIfOpen();
     });
 
     // Dropdown popover menus (File & More)
@@ -432,6 +448,7 @@ export class UIController {
       this.drawerPinned = true;
       this.drawer.classList.remove('collapsed');
       document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'true');
+      this.flushDrawerIfOpen();
     });
     document.getElementById('ctx-delete')?.addEventListener('click', () => this.app.deleteSelected());
 
@@ -469,6 +486,7 @@ export class UIController {
         this.drawerPinned = true;
         this.drawer.classList.remove('collapsed');
         document.getElementById('btn-toggle-inspector')?.setAttribute('aria-pressed', 'true');
+        this.flushDrawerIfOpen();
       }
     });
     document.getElementById('btn-ghost-toggle').addEventListener('click', () => {
@@ -1018,7 +1036,7 @@ export class UIController {
     }
 
     // Editable anchored W x H x D mm dimensions with Aspect Lock
-    solid.geometry.computeBoundingBox();
+    if (!solid.geometry.boundingBox) solid.geometry.computeBoundingBox();
     const size = solid.geometry.boundingBox.getSize(new THREE.Vector3());
     const w = Math.max(0.1, (size.x || 1) * solid.scale.x);
     const h = Math.max(0.1, (size.y || 1) * solid.scale.y);
@@ -1242,7 +1260,7 @@ export class UIController {
 
     const hint = document.createElement('p');
     hint.className = 'empty-note';
-    hint.textContent = 'Tip: Press F for Lay Flat, M for Measure, V to Move/Rotate/Scale.';
+    hint.textContent = 'Tip: Press F for Lay Flat, M for Measure, V to Look at Plane.';
     this.inspectorContent.appendChild(hint);
   }
 

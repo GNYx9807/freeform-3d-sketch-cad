@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { ensureCCW, dist2, hasSelfIntersection2D } from '../sketch/autoClean.js';
+import { ensureCCW, dist2, hasSelfIntersection2D, polygonAreaSigned } from '../sketch/autoClean.js';
 import { ensureOutwardNormals, ensureUVAttribute, normalizePlane } from './manifold.js';
 
 function cleanContour2D(points2D) {
@@ -92,10 +92,11 @@ function estimateMinRadius(contour) {
  * Supports positive or negative height (for Push/Pull) and optional safe bevel.
  */
 export function createExtrudeGeometry(points2D, plane, options = {}) {
-  const height = options.height ?? 20;
-  const requestedBevel = Math.max(0, options.bevel ?? 0);
-  if (Math.abs(height) < 0.05) {
-    throw new Error('Extrusion height must be non-zero.');
+  const height = Number(options.height ?? 20);
+  const rawBevel = Number(options.bevel ?? 0);
+  const requestedBevel = Number.isFinite(rawBevel) ? Math.max(0, rawBevel) : 0;
+  if (!Number.isFinite(height) || Math.abs(height) < 0.05) {
+    throw new Error('Extrusion height must be a finite non-zero number.');
   }
 
   const contour = cleanContour2D(points2D);
@@ -109,7 +110,7 @@ export function createExtrudeGeometry(points2D, plane, options = {}) {
   const pNorm = normalizePlane(plane);
   const absH = Math.abs(height);
   const minR = estimateMinRadius(contour);
-  const bevel = requestedBevel > 0.05
+  let bevel = requestedBevel > 0.05
     ? Math.min(requestedBevel, absH * 0.42, minR * 0.32)
     : 0;
 
@@ -120,11 +121,16 @@ export function createExtrudeGeometry(points2D, plane, options = {}) {
   const rings = [];
   if (bevel > 0.05) {
     const inset = insetContourCCW(contour, bevel);
-    rings.push({ pts: inset, z: h0 });
-    rings.push({ pts: contour, z: h0 + bevel });
-    rings.push({ pts: contour, z: h1 - bevel });
-    rings.push({ pts: inset, z: h1 });
-  } else {
+    if (polygonAreaSigned(inset) > 1e-3 && !hasSelfIntersection2D(inset, true)) {
+      rings.push({ pts: inset, z: h0 });
+      rings.push({ pts: contour, z: h0 + bevel });
+      rings.push({ pts: contour, z: h1 - bevel });
+      rings.push({ pts: inset, z: h1 });
+    } else {
+      bevel = 0;
+    }
+  }
+  if (rings.length === 0) {
     rings.push({ pts: contour, z: h0 });
     rings.push({ pts: contour, z: h1 });
   }

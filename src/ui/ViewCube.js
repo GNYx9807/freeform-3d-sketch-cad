@@ -139,7 +139,7 @@ export class ViewCubeController {
 
     if (!this.root) return;
 
-    this.root.addEventListener('pointerdown', (e) => {
+    this._onRootDown = (e) => {
       e.stopPropagation();
       if (this._dragPointerId !== null) return;
       if (this.sceneEl && this.sceneEl.contains(e.target)) {
@@ -148,7 +148,8 @@ export class ViewCubeController {
         this._dragLast = { x: e.clientX, y: e.clientY };
         this._didDrag = false;
       }
-    });
+    };
+    this.root.addEventListener('pointerdown', this._onRootDown);
 
     this._onWindowMove = (e) => {
       if (this._dragPointerId === null || e.pointerId !== this._dragPointerId) return;
@@ -182,7 +183,7 @@ export class ViewCubeController {
     window.addEventListener('pointerup', this._onWindowEnd);
     window.addEventListener('pointercancel', this._onWindowEnd);
 
-    this.root.addEventListener('click', (e) => {
+    this._onRootClick = (e) => {
       e.stopPropagation();
       if (this._didDrag) {
         this._didDrag = false;
@@ -209,7 +210,21 @@ export class ViewCubeController {
       if (e.target.closest('#btn-viewcube-fit')) {
         this.cb.onFitView?.();
       }
-    });
+    };
+    this.root.addEventListener('click', this._onRootClick);
+  }
+
+  dispose() {
+    if (this._onWindowMove) window.removeEventListener('pointermove', this._onWindowMove);
+    if (this._onWindowEnd) {
+      window.removeEventListener('pointerup', this._onWindowEnd);
+      window.removeEventListener('pointercancel', this._onWindowEnd);
+    }
+    if (this.root) {
+      if (this._onRootDown) this.root.removeEventListener('pointerdown', this._onRootDown);
+      if (this._onRootClick) this.root.removeEventListener('click', this._onRootClick);
+    }
+    this._dragPointerId = null;
   }
 
   /**

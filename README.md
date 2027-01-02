@@ -43,6 +43,10 @@ All generated solids maintain millimeter scale and outward-facing watertight top
 - **v2.6.1 Full-Operation Linked Mirror Sync, ViewCube 90° Arrows & Drag-Orbit, and 3-Tier WebGL Diagnostics:**
   - **ViewCube 90° Adjacent Face Arrows (`▲ ▼ ◀ ▶`) & Drag-Orbit:** Step straight to adjacent flat faces without tapping `3D` first, and drag directly on the ViewCube to orbit smoothly in 3D (zero extra WebGL context).
   - **Full-Operation Linked Mirror Sync (`mirrorPairId`):** With `Mirror X` enabled, linked pairs stay symmetrically synced across Move, Rotate, Scale, Push/Pull, Ribbon Thickness, Hollow, Boolean Cut, Knife Slice, Fastener Subtract, Copy, and Delete in single Undo steps (turn `Mirror X` off to edit independently).
+- **v2.6.2 Audit Hardening, Spatial-Hash Manifold Engine, Render/VRAM Optimization & Stress/Fuzz Suite:**
+  - Eliminated RAF fork storms, Push/Pull & Measure render stalls, and tablet VRAM leaks across `SceneManager`, `MeasureTool`, `ViewCube`, and `LiveDimensionOverlay`.
+  - Upgraded `manifold.js` with directed half-edge orientation + non-zero volume watertight validation, `Number.isFinite` geometry guards, O(N) 3D spatial-hash T-junction/micro-gap cleanup, and safe concave bevel / lateral Loft / vertical hairpin Ribbon handling.
+  - Added deferred collapsed-drawer DOM updates, version + reference WeakMap cache invalidation, clean `.GLB` export (excluding helper `LineSegments`), content-hashed offline PWA Service Worker precaching, and a 50-step stress/fuzz test suite (`tests/stress.test.js`).
   - **3-Tier WebGL Recovery & Real Diagnostics:** Escalates through Standard → Lightweight (fresh `<canvas>`) → Ultra-Lightweight (`250 ms` delay, `pixelRatio: 1`, shadows off) and surfaces real `webglcontextcreationerror` `statusMessage` details on the recovery screen.
 - **v2.6.0 Tablet Performance, Memory, Modular Architecture & Tablet UX Flow:**
   - **Versioned WeakMap Metrics Cache:** Caches per-geometry manifold topology & local bounding boxes keyed by `position.version` / `index.version`, eliminating redundant `geometry.clone()` + `analyzeManifold()` calls on every UI refresh.

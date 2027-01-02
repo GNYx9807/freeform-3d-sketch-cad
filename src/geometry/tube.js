@@ -3,7 +3,9 @@ import { ensureOutwardNormals, ensureUVAttribute } from './manifold.js';
 
 function cleanPath3D(points3D, closed) {
   const out = [];
+  if (!Array.isArray(points3D)) return out;
   for (const p of points3D) {
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) continue;
     const v = p instanceof THREE.Vector3 ? p.clone() : new THREE.Vector3(p.x, p.y, p.z);
     if (out.length === 0 || out[out.length - 1].distanceTo(v) > 1e-3) {
       out.push(v);
@@ -77,11 +79,13 @@ function buildBishopFrames(pts, closed) {
  * Open curves receive manifold end caps; closed curves stitch seamlessly into a torus-like loop.
  */
 export function createTubeGeometry(points3D, options = {}) {
-  const diameter = Math.max(0.5, options.diameter ?? 10);
+  const rawDia = Number(options.diameter ?? 10);
+  const diameter = Math.max(0.5, Number.isFinite(rawDia) ? rawDia : 10);
   const radius = diameter * 0.5;
   const profile = options.profile === 'square' ? 'square' : 'circular';
   const closed = Boolean(options.closed);
-  const radialSegments = profile === 'square' ? 4 : Math.max(8, Math.round(options.radialSegments ?? 24));
+  const rawSegs = Number(options.radialSegments ?? 24);
+  const radialSegments = profile === 'square' ? 4 : Math.max(8, Math.round(Number.isFinite(rawSegs) ? rawSegs : 24));
 
   const path = cleanPath3D(points3D, closed);
   const minPts = closed ? 3 : 2;
@@ -196,7 +200,7 @@ function sanitizeHairpinPath(path, closed, minTurnRadius = 1.5) {
       out.push(curr.clone().addScaledVector(dPrev, -rPrev));
       // Slight lateral offset perpendicular to reversal direction avoids collinear degeneracy
       const side = new THREE.Vector3(-dPrev.z, 0, dPrev.x);
-      if (side.lengthSq() < 1e-4) side.set(0, 1, 0);
+      if (side.lengthSq() < 1e-4) side.set(1, 0, 0);
       side.normalize();
       out.push(curr.clone().addScaledVector(dNext, rNext).addScaledVector(side, Math.min(0.25, rNext * 0.25)));
     } else {
@@ -211,13 +215,16 @@ function sanitizeHairpinPath(path, closed, minTurnRadius = 1.5) {
  * Open curves receive manifold end caps; closed curves stitch seamlessly into a closed loop.
  */
 export function createRibbonGeometry(points3D, options = {}) {
-  const width = Math.max(0.6, options.width ?? 4);
-  const thickness = Math.max(0.6, options.thickness ?? 4);
+  const rawW = Number(options.width ?? 4);
+  const rawT = Number(options.thickness ?? 4);
+  const width = Math.max(0.6, Number.isFinite(rawW) ? rawW : 4);
+  const thickness = Math.max(0.6, Number.isFinite(rawT) ? rawT : 4);
   const hw = width * 0.5;
   const ht = thickness * 0.5;
   const profile = options.profile === 'circular' ? 'circular' : 'rectangular';
   const closed = Boolean(options.closed);
-  const radialSegments = profile === 'circular' ? Math.max(8, Math.round(options.radialSegments ?? 20)) : 4;
+  const rawSegs = Number(options.radialSegments ?? 20);
+  const radialSegments = profile === 'circular' ? Math.max(8, Math.round(Number.isFinite(rawSegs) ? rawSegs : 20)) : 4;
 
   const rawPath = cleanPath3D(points3D, closed);
   const minPts = closed ? 3 : 2;
@@ -261,7 +268,8 @@ export function createRibbonGeometry(points3D, options = {}) {
         binormals[i] = bishop.binormals[i];
       } else {
         normals[i] = side.normalize();
-        binormals[i] = new THREE.Vector3().crossVectors(normals[i], t).normalize();
+        // Right-handed frame (T, N, B) matching buildBishopFrames
+        binormals[i] = new THREE.Vector3().crossVectors(t, normals[i]).normalize();
       }
     }
   } else {

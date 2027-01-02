@@ -177,6 +177,7 @@ export class InputRouter {
     this.linePolyPlane = null;
     this.linePolyHostSolidId = null;
     this.lineAngleLock = { deg: null, isPerp: false };
+    this.cb.onAxisGuideChange?.(null, null, null);
     this.cb.onStrokeCancel?.();
   }
 
@@ -192,6 +193,7 @@ export class InputRouter {
     this.linePolyPlane = null;
     this.linePolyHostSolidId = null;
     this.lineAngleLock = { deg: null, isPerp: false };
+    this.cb.onAxisGuideChange?.(null, null, null);
     this.cb.onShapeComplete?.('polygon', { points: pts, closed }, plane, { hostSolidId });
   }
 
@@ -368,6 +370,48 @@ export class InputRouter {
       // keep the workplane's depth fixed and project snapped points perpendicularly onto that exact plane!
       const isPlaneDepthLocked = this.workplane.mode !== 'auto' || Boolean(this.workplane.surfaceLock);
 
+      const drawShape = state.drawShape || 'freehand';
+
+      // For Line / Polygon vertices 2+, stay strictly on `linePolyPlane` without shifting the workplane
+      if (drawShape === 'line' && this.linePolyPts.length > 0 && this.linePolyPlane) {
+        let next2D = null;
+        if (anchor && anchor.point) {
+          next2D = this.workplane.projectPointTo2D(anchor.point, this.linePolyPlane);
+        } else {
+          const ptOnPolyPlane = intersectWorkplaneSafe(this.raycaster.ray, this.linePolyPlane, { maxDistMm: 500 });
+          if (!ptOnPolyPlane.point) return;
+          next2D = this.workplane.projectPointTo2D(ptOnPolyPlane.point, this.linePolyPlane);
+          if (state.snapEnabled) next2D = snapPoint2DToGrid(next2D, 5);
+        }
+
+        const first = this.linePolyPts[0];
+        if (this.linePolyPts.length >= 3 && Math.hypot(next2D.x - first.x, next2D.y - first.y) <= 8) {
+          this.finishLinePolygon(true);
+          return;
+        }
+        const last = this.linePolyPts[this.linePolyPts.length - 1];
+        if (state.snapEnabled && this.linePolyPts.length >= 1) {
+          const prevDir = this.linePolyPts.length >= 2
+            ? { x: last.x - this.linePolyPts[this.linePolyPts.length - 2].x, y: last.y - this.linePolyPts[this.linePolyPts.length - 2].y }
+            : null;
+          const angSnap = snapAngle2D(last, next2D, {
+            stepDeg: 45,
+            enterThresholdDeg: 6,
+            exitThresholdDeg: 9,
+            lockedAxisDeg: this.lineAngleLock.deg,
+            lockedIsPerp: this.lineAngleLock.isPerp,
+            prevDir,
+          });
+          if (angSnap.snapped) next2D = angSnap.point;
+        }
+        if (Math.hypot(next2D.x - last.x, next2D.y - last.y) >= 1) {
+          this.linePolyPts.push(next2D);
+          this.lineAngleLock = { deg: null, isPerp: false };
+          this.cb.onStrokeUpdate?.(this.linePolyPts, this.linePolyPlane, event.clientX, event.clientY);
+        }
+        return;
+      }
+
       let startWorldPt = null;
       if (anchor) {
         this.strokeHostSolidId = anchor.solidId || null;
@@ -430,51 +474,17 @@ export class InputRouter {
         startWorldPt = safeHit.point;
       }
 
-      const drawShape = state.drawShape || 'freehand';
       let start2D = this.workplane.projectPointTo2D(startWorldPt, this.strokePlane);
       if (state.snapEnabled && !anchor && drawShape !== 'freehand') {
         start2D = snapPoint2DToGrid(start2D, 5);
       }
 
-      // Line / Polygon tap-to-tap tool
+      // Line / Polygon tap-to-tap tool (first vertex)
       if (drawShape === 'line') {
-        if (this.linePolyPts.length === 0) {
-          this.linePolyPlane = this.strokePlane;
-          this.linePolyHostSolidId = this.strokeHostSolidId;
-          this.linePolyPts.push(start2D);
-          this.cb.onStrokeStart?.(startWorldPt, this.linePolyPlane);
-          return;
-        }
-        const ptOnPolyPlane = intersectWorkplaneSafe(this.raycaster.ray, this.linePolyPlane, { maxDistMm: 500 });
-        if (!ptOnPolyPlane.point) return;
-        let next2D = this.workplane.projectPointTo2D(ptOnPolyPlane.point, this.linePolyPlane);
-        if (state.snapEnabled && !anchor) next2D = snapPoint2DToGrid(next2D, 5);
-
-        const first = this.linePolyPts[0];
-        if (this.linePolyPts.length >= 3 && Math.hypot(next2D.x - first.x, next2D.y - first.y) <= 8) {
-          this.finishLinePolygon(true);
-          return;
-        }
-        const last = this.linePolyPts[this.linePolyPts.length - 1];
-        if (state.snapEnabled && this.linePolyPts.length >= 1) {
-          const prevDir = this.linePolyPts.length >= 2
-            ? { x: last.x - this.linePolyPts[this.linePolyPts.length - 2].x, y: last.y - this.linePolyPts[this.linePolyPts.length - 2].y }
-            : null;
-          const angSnap = snapAngle2D(last, next2D, {
-            stepDeg: 45,
-            enterThresholdDeg: 6,
-            exitThresholdDeg: 9,
-            lockedAxisDeg: this.lineAngleLock.deg,
-            lockedIsPerp: this.lineAngleLock.isPerp,
-            prevDir,
-          });
-          if (angSnap.snapped) next2D = angSnap.point;
-        }
-        if (Math.hypot(next2D.x - last.x, next2D.y - last.y) >= 1) {
-          this.linePolyPts.push(next2D);
-          this.lineAngleLock = { deg: null, isPerp: false };
-          this.cb.onStrokeUpdate?.(this.linePolyPts, this.linePolyPlane, event.clientX, event.clientY);
-        }
+        this.linePolyPlane = this.strokePlane;
+        this.linePolyHostSolidId = this.strokeHostSolidId;
+        this.linePolyPts.push(start2D);
+        this.cb.onStrokeStart?.(startWorldPt, this.linePolyPlane);
         return;
       }
 

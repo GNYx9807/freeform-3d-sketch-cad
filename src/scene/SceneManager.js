@@ -205,6 +205,7 @@ export class SceneManager {
     };
     this.handleContextRestored = () => {
       this.contextLost = false;
+      this.resize();
       this.cb.onContextRestored?.();
       this.requestRender();
     };
@@ -226,6 +227,7 @@ export class SceneManager {
     // Subtle world origin axes
     const axes = new THREE.AxesHelper(24);
     axes.position.set(0, 0.05, 0);
+    this.axes = axes;
     this.scene.add(axes);
 
     // OrbitControls: right-drag / 1-finger touch orbits, 2-finger zooms/pans
@@ -583,56 +585,6 @@ export class SceneManager {
     return pose;
   }
 
-  /**
-   * Smoothly frames selected objects (or all visible scene geometry if none selected).
-   */
-  zoomToFit(selectedIds = [], durationMs = 250) {
-    const box = new THREE.Box3();
-    const idSet = new Set(selectedIds || []);
-
-    const expandFromObjects = (filterSelected) => {
-      for (const [id, mesh] of this.solidMeshes.entries()) {
-        if (!mesh.visible) continue;
-        if (filterSelected && !idSet.has(id)) continue;
-        mesh.updateWorldMatrix(true, false);
-        box.expandByObject(mesh);
-      }
-      for (const [id, line] of this.sketchObjects.entries()) {
-        if (!line.visible) continue;
-        if (filterSelected && !idSet.has(id)) continue;
-        line.updateWorldMatrix(true, false);
-        box.expandByObject(line);
-      }
-    };
-
-    if (idSet.size > 0) expandFromObjects(true);
-    if (box.isEmpty()) expandFromObjects(false);
-
-    const pose = computeZoomToFitPose(box, this.camera.position, this.controls.target, this.camera.fov || 42, 1.45);
-    if (durationMs <= 0) {
-      this.cameraAnim = null;
-      this.camera.position.copy(pose.position);
-      this.controls.target.copy(pose.target);
-      this.controls.update();
-      this.viewCube?.syncFromCamera(this.camera);
-      this.requestRender();
-      return pose;
-    }
-
-    this.cameraAnim = {
-      startTime: performance.now(),
-      durationMs,
-      fromPos: this.camera.position.clone(),
-      toPos: pose.position,
-      fromTarget: this.controls.target.clone(),
-      toTarget: pose.target,
-      fromUp: this.camera.up.clone(),
-      toUp: this.camera.up.clone(),
-    };
-    this.requestRender();
-    return pose;
-  }
-
   animate() {
     this.rafId = null;
     if (this.contextLost) return;
@@ -672,11 +624,39 @@ export class SceneManager {
 
       if (this.needsRender) {
         this.needsRender = false;
-        this.measureTool.updateLabelPosition(this.canvas);
-        this.liveDim.updatePosition();
-        this.reticle.updateLabelPosition();
-        this.pushPull.updateBadgePosition?.();
-        this.viewCube?.syncFromCamera(this.camera);
+        this.camera.updateMatrixWorld();
+        const camEls = this.camera.matrixWorld.elements;
+        const lastEls = this._lastSyncedCamEls;
+        let camChanged = !lastEls;
+        if (!camChanged) {
+          for (let i = 0; i < 16; i++) {
+            if (Math.abs(camEls[i] - lastEls[i]) > 1e-6) {
+              camChanged = true;
+              break;
+            }
+          }
+        }
+        const vpW = this.canvas.clientWidth || this.canvas.width;
+        const vpH = this.canvas.clientHeight || this.canvas.height;
+        const vpChanged = this._lastVpW !== vpW || this._lastVpH !== vpH;
+
+        if (camChanged) {
+          if (!this._lastSyncedCamEls) this._lastSyncedCamEls = new Float32Array(16);
+          this._lastSyncedCamEls.set(camEls);
+          this.viewCube?.syncFromCamera(this.camera);
+        }
+        if (camChanged || vpChanged) {
+          this._lastVpW = vpW;
+          this._lastVpH = vpH;
+          this.measureTool.updateLabelPosition(this.canvas);
+          this.liveDim.updatePosition();
+          this.reticle.updateLabelPosition();
+          this.pushPull.updateBadgePosition?.();
+        } else {
+          // Still update active dynamic badges when objects move while camera is static
+          this.liveDim.updatePosition();
+          this.pushPull.updateBadgePosition?.();
+        }
         this.renderer.render(this.scene, this.camera);
       }
     } finally {
@@ -769,15 +749,24 @@ export class SceneManager {
     for (const [id, sk] of sketchesMap.entries()) {
       alive.add(id);
       let line = this.sketchObjects.get(id);
-      const pts3 = getSketchWorldPoints(sk);
-      if (sk.closed && pts3.length >= 3) {
-        pts3.push(pts3[0].clone());
-      }
       const isSelected = selectedIds.includes(id);
       const baseColor = isSelected ? 0x38bdf8 : sk.is3DPolyline ? 0xf472b6 : sk.type === 'circle' ? 0x34d399 : sk.type === 'rectangle' ? 0xa78bfa : 0xfbbf24;
       const color = ghostMode && !isSelected ? 0x64748b : baseColor;
 
+      const srcPts = sk.is3DPolyline ? sk.points3D : (sk.mode === 'raw' ? sk.rawPoints : sk.points);
+      const p0 = srcPts?.[0];
+      const pLast = srcPts?.[srcPts.length - 1];
+      const pl = sk.plane;
+      const geomKey =
+        `${sk.is3DPolyline ? 1 : 0}|${sk.mode}|${sk.closed ? 1 : 0}|${srcPts?.length || 0}|` +
+        `${p0 ? `${p0.x},${p0.y},${p0.z ?? 0}` : ''}|${pLast ? `${pLast.x},${pLast.y},${pLast.z ?? 0}` : ''}|` +
+        `${pl?.origin ? `${pl.origin.x},${pl.origin.y},${pl.origin.z}` : ''}`;
+
       if (!line) {
+        const pts3 = getSketchWorldPoints(sk);
+        if (sk.closed && pts3.length >= 3) {
+          pts3.push(pts3[0].clone());
+        }
         const geo = new THREE.BufferGeometry().setFromPoints(pts3);
         const mat = new THREE.LineBasicMaterial({
           color,
@@ -785,16 +774,30 @@ export class SceneManager {
           opacity: ghostMode && !isSelected ? 0.3 : 1.0,
         });
         line = new THREE.Line(geo, mat);
-        line.userData = { id, kind: 'sketch' };
+        line.userData = { id, kind: 'sketch', srcPtsRef: srcPts, geomKey };
         this.sketchObjects.set(id, line);
         this.sketchesGroup.add(line);
       } else {
-        line.geometry.dispose();
-        line.geometry = new THREE.BufferGeometry().setFromPoints(pts3);
-        line.material.color.setHex(color);
-        line.material.transparent = ghostMode && !isSelected;
-        line.material.opacity = ghostMode && !isSelected ? 0.3 : 1.0;
-        line.material.needsUpdate = true;
+        if (line.userData.srcPtsRef !== srcPts || line.userData.geomKey !== geomKey) {
+          const pts3 = getSketchWorldPoints(sk);
+          if (sk.closed && pts3.length >= 3) {
+            pts3.push(pts3[0].clone());
+          }
+          line.geometry.dispose();
+          line.geometry = new THREE.BufferGeometry().setFromPoints(pts3);
+          line.userData.srcPtsRef = srcPts;
+          line.userData.geomKey = geomKey;
+        }
+        const wantTransparent = ghostMode && !isSelected;
+        const wantOpacity = wantTransparent ? 0.3 : 1.0;
+        if (line.material.color.getHex() !== color) {
+          line.material.color.setHex(color);
+        }
+        if (line.material.transparent !== wantTransparent || line.material.opacity !== wantOpacity) {
+          line.material.transparent = wantTransparent;
+          line.material.opacity = wantOpacity;
+          line.material.needsUpdate = true;
+        }
       }
       line.visible = sk.visible;
     }
@@ -839,6 +842,7 @@ export class SceneManager {
       outline.raycast = () => {}; // Never interfere with raycasting
       mesh.add(outline);
       mesh.userData.edgeOutline = outline;
+      mesh.userData.edgeOutlinePosVersion = geometry?.getAttribute?.('position')?.version ?? 0;
     } catch {}
   }
 
@@ -857,9 +861,12 @@ export class SceneManager {
         this.solidsGroup.add(mesh);
       } else {
         mesh.userData.name = solid.name;
+        const posVer = solid.geometry?.getAttribute?.('position')?.version ?? 0;
         if (mesh.geometry !== solid.geometry) {
           mesh.geometry.dispose?.();
           mesh.geometry = solid.geometry;
+          this.attachFeatureEdgeOutline(mesh, solid.geometry, isSelected);
+        } else if (mesh.userData.edgeOutlinePosVersion !== posVer) {
           this.attachFeatureEdgeOutline(mesh, solid.geometry, isSelected);
         } else if (mesh.userData.edgeOutline) {
           mesh.userData.edgeOutline.material = isSelected ? this.solidEdgeSelMat : this.solidEdgeMat;
@@ -978,6 +985,7 @@ export class SceneManager {
    * without disturbing the active user camera or canvas size.
    */
   capture4ViewSnapshot(size = 768) {
+    if (this.contextLost) return null;
     const half = Math.floor(size / 2);
     const outCanvas = document.createElement('canvas');
     outCanvas.width = size;
@@ -1026,31 +1034,34 @@ export class SceneManager {
     this.renderer.setPixelRatio(1);
     this.renderer.setSize(half, half, false);
 
-    for (const v of views) {
-      tempCam.position.set(...v.pos);
-      tempCam.up.set(...v.up);
-      tempCam.lookAt(center);
-      this.renderer.render(this.scene, tempCam);
-      ctx.drawImage(this.renderer.domElement, v.x, v.y, half, half);
+    try {
+      for (const v of views) {
+        tempCam.position.set(...v.pos);
+        tempCam.up.set(...v.up);
+        tempCam.lookAt(center);
+        this.renderer.render(this.scene, tempCam);
+        ctx.drawImage(this.renderer.domElement, v.x, v.y, half, half);
 
-      ctx.strokeStyle = '#283348';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(v.x, v.y, half, half);
-      ctx.fillStyle = 'rgba(11, 14, 20, 0.75)';
-      ctx.fillRect(v.x + 8, v.y + 8, 96, 22);
-      ctx.fillStyle = '#e8eef7';
-      ctx.font = 'bold 11px ui-sans-serif, system-ui, sans-serif';
-      ctx.fillText(v.label, v.x + 14, v.y + 23);
+        ctx.strokeStyle = '#283348';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(v.x, v.y, half, half);
+        ctx.fillStyle = 'rgba(11, 14, 20, 0.75)';
+        ctx.fillRect(v.x + 8, v.y + 8, 96, 22);
+        ctx.fillStyle = '#e8eef7';
+        ctx.font = 'bold 11px ui-sans-serif, system-ui, sans-serif';
+        ctx.fillText(v.label, v.x + 14, v.y + 23);
+      }
+      return outCanvas.toDataURL('image/png');
+    } finally {
+      // Restore renderer and helpers even if drawImage or render throws
+      this.renderer.setPixelRatio(prevPixelRatio);
+      this.renderer.setSize(prevSize.x, prevSize.y, false);
+      this.transformHelper.visible = savedHelperVis;
+      this.pushPull.group.visible = savedPushVis;
+      if (!this.contextLost) {
+        this.renderer.render(this.scene, this.camera);
+      }
     }
-
-    // Restore renderer and helpers
-    this.renderer.setPixelRatio(prevPixelRatio);
-    this.renderer.setSize(prevSize.x, prevSize.y, false);
-    this.transformHelper.visible = savedHelperVis;
-    this.pushPull.group.visible = savedPushVis;
-    this.renderer.render(this.scene, this.camera);
-
-    return outCanvas.toDataURL('image/png');
   }
 
   showSlicePreview(partA, partB, smaller = 'A') {
@@ -1098,6 +1109,27 @@ export class SceneManager {
     this.axisGuideLine?.material?.dispose();
     this.solidEdgeMat?.dispose();
     this.solidEdgeSelMat?.dispose();
+    this.axes?.geometry?.dispose();
+    this.axes?.material?.dispose();
+    for (const mesh of this.solidMeshes.values()) {
+      if (mesh.userData.edgeOutline) {
+        mesh.remove(mesh.userData.edgeOutline);
+        mesh.userData.edgeOutline.geometry?.dispose();
+        mesh.userData.edgeOutline = null;
+      }
+      this.solidsGroup.remove(mesh);
+      mesh.geometry?.dispose?.();
+    }
+    this.solidMeshes.clear();
+    for (const line of this.sketchObjects.values()) {
+      this.sketchesGroup.remove(line);
+      line.geometry?.dispose();
+      line.material?.dispose();
+    }
+    this.sketchObjects.clear();
+    this.measureTool?.dispose?.();
+    this.viewCube?.dispose?.();
+    this.liveDim?.dispose?.();
     this.pushPull?.dispose?.();
     this.reticle?.dispose?.();
     this.refImage?.clear?.();

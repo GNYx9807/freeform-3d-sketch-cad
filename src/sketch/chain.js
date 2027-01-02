@@ -150,8 +150,8 @@ export function tryAutoChainSketch(newSketch, existingSketches, options = {}) {
     }
   }
 
-  // Also check self-closure if the new sketch itself was drawn as a loop
-  const isClosed = chainPts.length >= 3 && chainPts[0].distanceTo(chainPts[chainPts.length - 1]) <= tol;
+  // Require at least 4 points (3 distinct corners + closing vertex) to form a valid closed loop
+  const isClosed = chainPts.length >= 4 && chainPts[0].distanceTo(chainPts[chainPts.length - 1]) <= tol;
   if (consumedIds.length === 0 && !isClosed) {
     return { chained: false };
   }
@@ -176,7 +176,7 @@ export function tryAutoChainSketch(newSketch, existingSketches, options = {}) {
       id: baseId,
       name: isClosed ? `Closed Loop (${pts2.length} pts)` : `Chain (${pts2.length} pts)`,
       visible: true,
-      type: isClosed ? 'freeform' : 'line',
+      type: isClosed || pts2.length > 2 ? 'freeform' : 'line',
       closed: isClosed,
       is3DPolyline: false,
       mode: 'clean',

@@ -1,6 +1,28 @@
 import * as THREE from 'three';
 import { boundingBox2D, dist2, ensureCCW, generatePointsFromParams, polylineLength } from '../sketch/autoClean.js';
 import { computeSolidWorldBBox } from './layFlat.js';
+import { ensureOutwardNormals } from './manifold.js';
+
+function bakeRotatedTransformIfNeeded(solid) {
+  const hasRot =
+    Math.abs(solid.rotation?.x || 0) > 1e-6 ||
+    Math.abs(solid.rotation?.y || 0) > 1e-6 ||
+    Math.abs(solid.rotation?.z || 0) > 1e-6;
+  if (!hasRot) return;
+  const mat = new THREE.Matrix4().compose(
+    solid.position,
+    new THREE.Quaternion().setFromEuler(solid.rotation),
+    solid.scale
+  );
+  const baked = solid.geometry.clone();
+  baked.applyMatrix4(mat);
+  ensureOutwardNormals(baked);
+  solid.geometry.dispose();
+  solid.geometry = baked;
+  solid.position.set(0, 0, 0);
+  solid.rotation.set(0, 0, 0);
+  solid.scale.set(1, 1, 1);
+}
 
 /**
  * Computes real-time cursor feedback metrics while drawing a 2D stroke on a workplane.
@@ -194,6 +216,7 @@ export function resizeSolidAnchored(solid, axis, targetMm, options = {}) {
   if (aspectLock) {
     solid.scale.multiplyScalar(ratio);
   } else {
+    bakeRotatedTransformIfNeeded(solid);
     solid.scale[axis] *= ratio;
   }
 
@@ -253,6 +276,7 @@ export function scaleSolidToMeasuredDistance(solid, pointA, pointB, targetDistan
   const domAxis = dx >= dy && dx >= dz ? 'x' : dy >= dz ? 'y' : 'z';
 
   if (mode === 'axis') {
+    bakeRotatedTransformIfNeeded(solid);
     solid.scale[domAxis] *= ratio;
   } else {
     solid.scale.multiplyScalar(ratio);

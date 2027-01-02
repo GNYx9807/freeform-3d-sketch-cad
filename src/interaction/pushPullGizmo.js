@@ -341,6 +341,14 @@ export class PushPullGizmo {
     form.addEventListener('pointerdown', (e) => e.stopPropagation());
     form.addEventListener('click', (e) => e.stopPropagation());
 
+    const isCoarse = Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+    if (isCoarse) {
+      input1.setAttribute('inputmode', 'none');
+      if (input2) input2.setAttribute('inputmode', 'none');
+    }
+    input1.addEventListener('numpadcancel', cancel);
+    if (input2) input2.addEventListener('numpadcancel', cancel);
+
     this.badgeEl.appendChild(form);
     input1.focus();
     input1.select();

@@ -103,6 +103,7 @@ class SketchCADApp {
       },
       onCommitSketchDimension: (id, v1, field, v2) => this.resizeSelectedSketchDimension(id, v1, field, v2),
       onContextLost: () => {
+        this.inputRouter?.cancelStroke?.();
         this.autosave?.flush?.();
         showFatalRecoveryOverlay(
           'WebGL Context Lost',
@@ -433,7 +434,7 @@ class SketchCADApp {
   }
 
   registerServiceWorker() {
-    if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    if (import.meta.env.PROD && 'serviceWorker' in navigator && location.protocol.startsWith('http')) {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
     }
   }
@@ -1313,6 +1314,11 @@ class SketchCADApp {
         throw err;
       }
       if (merged !== geometry) {
+        const check = analyzeManifold(merged);
+        if (!check.isWatertight) {
+          merged.dispose();
+          throw new Error('Mirror merge produced a non-watertight mesh.');
+        }
         geometry.dispose();
       }
       const solid = this.createSolidRecord(name, kind, merged, meta);
@@ -1480,6 +1486,12 @@ class SketchCADApp {
         plane: sk.plane,
       }));
       const geo = createLoftGeometry(profiles, { samples: 48 });
+      const check = analyzeManifold(geo);
+      if (!check.isWatertight) {
+        geo.dispose();
+        this.ui.showToast('Loft produced a non-watertight mesh.');
+        return;
+      }
       const solid = this.addSolidWithMirror(`Loft ${this.state.solids.size + 1}`, 'loft', geo, { profiles: sketches.length });
       this.state.selectedIds = [solid.id];
       this.state.pushHistory();
@@ -1867,6 +1879,12 @@ class SketchCADApp {
       baseGeo.dispose();
 
       if (config.merge && res.merged) {
+        const check = analyzeManifold(res.merged);
+        if (!check.isWatertight) {
+          res.merged.dispose();
+          this.ui.showToast('Merged array produced a non-watertight mesh — kept original solid.');
+          return null;
+        }
         solid.geometry.dispose();
         solid.geometry = res.merged;
         solid.position.set(0, 0, 0);
@@ -1881,12 +1899,21 @@ class SketchCADApp {
       }
 
       const createdIds = [solid.id];
+      if (config.kind === 'circular' && res.geometries[0]) {
+        // Keep res.geometries[0] so the primary solid sits on the circular array radius
+        solid.geometry.dispose();
+        solid.geometry = res.geometries[0];
+        solid.position.set(0, 0, 0);
+        solid.rotation.set(0, 0, 0);
+        solid.scale.set(1, 1, 1);
+      } else if (res.geometries[0]) {
+        res.geometries[0].dispose();
+      }
       for (let i = 1; i < res.geometries.length; i++) {
         const copy = this.createSolidRecord(`${solid.name} [${i + 1}]`, 'array', res.geometries[i], { arrayKind: config.kind });
         this.state.solids.set(copy.id, copy);
         createdIds.push(copy.id);
       }
-      if (res.geometries[0]) res.geometries[0].dispose();
       this.state.selectedIds = createdIds;
       this.state.pushHistory();
       this.refreshUI();
@@ -2027,7 +2054,12 @@ class SketchCADApp {
   setDepthOffset(offsetMm) {
     this.state.depthOffset = Math.max(-100, Math.min(100, Math.round(offsetMm)));
     this.sceneMgr.workplane.setDepthOffset(this.state.depthOffset);
-    this.refreshUI();
+    this.ui.syncHeader(
+      this.state,
+      this.sceneMgr.workplane.getActivePlane().label,
+      Boolean(this.sceneMgr.workplane.surfaceLock)
+    );
+    this.sceneMgr.requestRender();
   }
 
   toggleMirrorAxis(axis) {
@@ -2446,7 +2478,11 @@ class SketchCADApp {
   export3MF() { return this.io.export3MF(); }
   exportGLB() { return this.io.exportGLB(); }
 
-  updateMetrics() {
+  updateMetrics(force = false) {
+    if (!force && this.ui.isDrawerCollapsed?.()) {
+      this.ui._drawerDirty = true;
+      return;
+    }
     const meshes = this.sceneMgr.getVisibleSolidMeshes();
     if (meshes.length === 0) {
       this.ui.updateAnalysis(null);
@@ -2465,7 +2501,7 @@ class SketchCADApp {
       this.state.tool
     );
     this.sceneMgr.syncPushPullHandle(this.state.sketches, this.state.solids, this.state.selectedIds, this.liveBoolSession);
-    this.updateMetrics();
+    this.updateMetrics(false);
   }
 
   getSerializedCadState() { return this.ai.getSerializedCadState(); }
@@ -2482,8 +2518,13 @@ class SketchCADApp {
       this.sceneMgr.workplane.getActivePlane().label,
       Boolean(this.sceneMgr.workplane.surfaceLock)
     );
-    this.ui.renderOutliner(this.state);
-    this.ui.renderInspector(this.state);
+    if (this.ui.isDrawerCollapsed?.()) {
+      this.ui._drawerDirty = true;
+    } else {
+      this.ui._drawerDirty = false;
+      this.ui.renderOutliner(this.state);
+      this.ui.renderInspector(this.state);
+    }
     if (this.state.sketches.size > 0 || this.state.solids.size > 0) {
       this.scheduleAutosave();
     }

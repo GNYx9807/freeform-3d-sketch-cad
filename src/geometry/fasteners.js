@@ -27,8 +27,8 @@ const XZ_PLANE = {
 
 export function getFastenerDimensions(size = 'M3', clearancePreset = 'normal') {
   const spec = METRIC_SPECS[size] || METRIC_SPECS.M3;
-  const clearanceMm = typeof clearancePreset === 'number'
-    ? clearancePreset
+  const clearanceMm = typeof clearancePreset === 'number' && Number.isFinite(clearancePreset)
+    ? Math.max(0, clearancePreset)
     : (CLEARANCE_PRESETS[clearancePreset] ?? CLEARANCE_PRESETS.normal);
 
   const holeDia = round2(spec.shaftDia + clearanceMm);
@@ -69,8 +69,10 @@ export function createFastenerCutterGeometry(options = {}) {
   const size = options.size && METRIC_SPECS[options.size] ? options.size : 'M3';
   const type = options.type || 'counterbore';
   const clearance = options.clearance ?? 'normal';
-  const depthMm = Math.max(2, Number(options.depthMm ?? 16));
-  const segments = Math.max(16, Math.round(Number(options.segments ?? 28)));
+  const rawDepth = Number(options.depthMm ?? 16);
+  const depthMm = Math.max(2, Number.isFinite(rawDepth) ? rawDepth : 16);
+  const rawSegs = Number(options.segments ?? 28);
+  const segments = Math.max(16, Math.round(Number.isFinite(rawSegs) ? rawSegs : 28));
   const dims = getFastenerDimensions(size, clearance);
 
   const topOver = 2.0; // Extend slightly above surface for clean Boolean subtract
@@ -164,7 +166,9 @@ export function createFastenerCutterGeometry(options = {}) {
  * entry plane (Y=0) onto `hitPoint`.
  */
 export function orientGeometryToSurface(geometry, hitPoint, faceNormalWorld) {
-  const n = faceNormalWorld.clone().normalize();
+  const n = faceNormalWorld && Number.isFinite(faceNormalWorld.x) && Number.isFinite(faceNormalWorld.y) && Number.isFinite(faceNormalWorld.z) && faceNormalWorld.lengthSq() > 1e-10
+    ? faceNormalWorld.clone().normalize()
+    : new THREE.Vector3(0, 1, 0);
   const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
   const mat = new THREE.Matrix4().compose(hitPoint, q, new THREE.Vector3(1, 1, 1));
   const out = geometry.clone();

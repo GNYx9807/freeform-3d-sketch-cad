@@ -46,8 +46,10 @@ function mergeArrayCopies(copies) {
  */
 export function createLinearArray(geometry, options = {}) {
   const axis = ['x', 'y', 'z'].includes(options.axis) ? options.axis : 'x';
-  const count = Math.max(2, Math.min(32, Math.round(Number(options.count ?? 3))));
-  const spacingMm = Number(options.spacingMm ?? 20);
+  const rawCount = Number(options.count ?? 3);
+  const count = Math.max(2, Math.min(32, Math.round(Number.isFinite(rawCount) ? rawCount : 3)));
+  const rawSpacing = Number(options.spacingMm ?? 20);
+  const spacingMm = Number.isFinite(rawSpacing) ? rawSpacing : 20;
   const merge = Boolean(options.merge);
 
   const copies = [];
@@ -74,9 +76,12 @@ export function createLinearArray(geometry, options = {}) {
  */
 export function createCircularArray(geometry, options = {}) {
   const axis = ['x', 'y', 'z'].includes(options.axis) ? options.axis : 'y';
-  const count = Math.max(2, Math.min(36, Math.round(Number(options.count ?? 6))));
-  const radiusMm = Number(options.radiusMm ?? 30);
-  const totalAngleDeg = Number(options.totalAngleDeg ?? 360);
+  const rawCount = Number(options.count ?? 6);
+  const count = Math.max(2, Math.min(36, Math.round(Number.isFinite(rawCount) ? rawCount : 6)));
+  const rawRadius = Number(options.radiusMm ?? 30);
+  const radiusMm = Number.isFinite(rawRadius) ? rawRadius : 30;
+  const rawAngle = Number(options.totalAngleDeg ?? 360);
+  const totalAngleDeg = Number.isFinite(rawAngle) ? rawAngle : 360;
   const merge = Boolean(options.merge);
 
   const isFullCircle = Math.abs(Math.abs(totalAngleDeg) - 360) < 0.01;

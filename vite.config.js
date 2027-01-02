@@ -1,10 +1,12 @@
 import { defineConfig } from 'vite';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 /**
  * Injects all built hashed JS/CSS chunks (including lazy-loaded dynamic import chunks)
- * into dist/sw.js so offline PWA users never fail when opening Export/Import/AI/Slice offline.
+ * and a content-hashed CACHE_NAME into dist/sw.js so offline PWA users always receive
+ * fresh releases and never fail when opening Export/Import/AI/Slice offline.
  */
 function precacheSwPlugin() {
   return {
@@ -21,11 +23,16 @@ function precacheSwPlugin() {
         .sort()
         .map((f) => `./assets/${f}`);
 
+      const hash = crypto
+        .createHash('sha256')
+        .update(assetFiles.join('|'))
+        .digest('hex')
+        .slice(0, 8);
+
       const swSrc = fs.readFileSync(swPath, 'utf8');
-      const patched = swSrc.replace(
-        '/* __PRECACHE_ASSETS__ */ []',
-        JSON.stringify(assetFiles)
-      );
+      const patched = swSrc
+        .replace("'sketch3d-cad-v2.6.2'", `'sketch3d-cad-v2.6.2-${hash}'`)
+        .replace('/* __PRECACHE_ASSETS__ */ []', JSON.stringify(assetFiles));
       fs.writeFileSync(swPath, patched, 'utf8');
     },
   };

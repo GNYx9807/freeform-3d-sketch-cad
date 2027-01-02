@@ -7,9 +7,18 @@ const BED_DOWN = new THREE.Vector3(0, -1, 0);
  * onto the Y=0 build plate. Handles the 180-degree antiparallel case deterministically.
  */
 export function computeLayFlatQuaternion(faceNormalWorld) {
+  const q = new THREE.Quaternion();
+  if (
+    !faceNormalWorld ||
+    !Number.isFinite(faceNormalWorld.x) ||
+    !Number.isFinite(faceNormalWorld.y) ||
+    !Number.isFinite(faceNormalWorld.z) ||
+    faceNormalWorld.lengthSq() < 1e-10
+  ) {
+    return q;
+  }
   const n = faceNormalWorld.clone().normalize();
   const dot = n.dot(BED_DOWN);
-  const q = new THREE.Quaternion();
 
   if (dot > 1 - 1e-6) {
     return q; // Identity — already flat on bed

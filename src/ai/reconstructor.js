@@ -7,7 +7,7 @@ import { createLoftGeometry } from '../geometry/loft.js';
 import { performBoolean } from '../geometry/boolean.js';
 import { createShellGeometry } from '../geometry/shell.js';
 import { createMirroredGeometry, getActiveMirrorCombos, combineGeometriesSimple } from '../geometry/mirror.js';
-import { ensureOutwardNormals, ensureUVAttribute, mergeAndWeld } from '../geometry/manifold.js';
+import { analyzeManifold, ensureOutwardNormals, ensureUVAttribute, mergeAndWeld } from '../geometry/manifold.js';
 
 const XZ_PLANE = {
   origin: new THREE.Vector3(0, 0, 0),
@@ -168,6 +168,12 @@ function applyModifiers(geo, { shell, mirror, layFlat }) {
 
   if (shell) {
     const shelled = createShellGeometry(curr, shell);
+    const check = analyzeManifold(shelled);
+    if (!check.isWatertight) {
+      shelled.dispose();
+      curr.dispose();
+      throw new Error('AI shell modifier produced a non-watertight mesh.');
+    }
     curr.dispose();
     curr = shelled;
   }
@@ -186,6 +192,11 @@ function applyModifiers(geo, { shell, mirror, layFlat }) {
           acc.dispose();
           copies[i].dispose();
           acc = next;
+        }
+        const check = analyzeManifold(acc);
+        if (!check.isWatertight) {
+          acc.dispose();
+          throw new Error('AI mirror merge produced a non-watertight mesh.');
         }
         curr = acc;
       } else {
@@ -240,6 +251,11 @@ export function reconstructDesign(payload) {
     const targetRec = registry.get(b.target);
     const toolRec = registry.get(b.tool);
     let resultGeo = performBoolean(targetRec.geometry, null, toolRec.geometry, null, b.operation);
+    const boolCheck = analyzeManifold(resultGeo);
+    if (!boolCheck.isWatertight) {
+      resultGeo.dispose();
+      throw new Error(`AI boolean "${b.id}" (${b.operation}) produced a non-watertight mesh.`);
+    }
     resultGeo = applyModifiers(resultGeo, b);
     consumed.add(b.target);
     consumed.add(b.tool);

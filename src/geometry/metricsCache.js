@@ -29,7 +29,13 @@ export function getCachedManifoldEntry(geometry) {
   const idxVersion = idx ? (idx.version ?? 0) : -1;
 
   const cached = geometryMetricsCache.get(geometry);
-  if (cached && cached.posVersion === posVersion && cached.idxVersion === idxVersion) {
+  if (
+    cached &&
+    cached.posAttr === pos &&
+    cached.idxAttr === idx &&
+    cached.posVersion === posVersion &&
+    cached.idxVersion === idxVersion
+  ) {
     cacheHits++;
     return cached;
   }
@@ -44,7 +50,7 @@ export function getCachedManifoldEntry(geometry) {
         new THREE.Vector3(...analysis.boundingBox.max)
       );
 
-  const entry = { posVersion, idxVersion, analysis, localBox };
+  const entry = { posAttr: pos, idxAttr: idx, posVersion, idxVersion, analysis, localBox };
   geometryMetricsCache.set(geometry, entry);
   return entry;
 }
@@ -83,7 +89,7 @@ export function computeSceneSolidMetrics(meshes) {
 
     const a = entry.analysis;
     const det = Math.abs(mesh.matrixWorld.determinant());
-    const volScale = Number.isFinite(det) && det > 1e-9 ? det : 1;
+    const volScale = Number.isFinite(det) ? det : 0;
 
     worldBox.copy(entry.localBox).applyMatrix4(mesh.matrixWorld);
 

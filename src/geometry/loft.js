@@ -78,6 +78,38 @@ function signedArea2D(pts2) {
   return a * 0.5;
 }
 
+function computeRingNewellNormal(ring3D, fallback) {
+  const n = new THREE.Vector3();
+  const len = ring3D.length;
+  for (let i = 0; i < len; i++) {
+    const curr = ring3D[i];
+    const next = ring3D[(i + 1) % len];
+    n.x += (curr.y - next.y) * (curr.z + next.z);
+    n.y += (curr.z - next.z) * (curr.x + next.x);
+    n.z += (curr.x - next.x) * (curr.y + next.y);
+  }
+  if (n.lengthSq() < 1e-10) {
+    return fallback.clone().normalize();
+  }
+  return n.normalize();
+}
+
+function projectRingForCap(ring3D, planeNormalHint, fallbackDir) {
+  let n = planeNormalHint ? planeNormalHint.clone() : computeRingNewellNormal(ring3D, fallbackDir);
+  if (n.lengthSq() < 1e-10) n = fallbackDir.clone();
+  n.normalize();
+  let pts2 = projectToLocal2D(ring3D, n);
+  if (Math.abs(signedArea2D(pts2)) < 1e-6) {
+    n = computeRingNewellNormal(ring3D, fallbackDir);
+    pts2 = projectToLocal2D(ring3D, n);
+  }
+  if (signedArea2D(pts2) < 0) {
+    // Flip projection normal so cap 2D loop is CCW in ring vertex order (0..samples-1)
+    pts2 = projectToLocal2D(ring3D, n.clone().negate());
+  }
+  return pts2;
+}
+
 /**
  * Lofts 2 or more closed profiles into a single watertight 3D BufferGeometry.
  * Each profile can be `{ points2D, plane }` or `{ points3D, plane }`.
@@ -87,7 +119,8 @@ export function createLoftGeometry(profiles, options = {}) {
     throw new Error('Loft requires at least 2 closed sketch profiles.');
   }
 
-  const samples = Math.max(12, Math.round(options.samples ?? 48));
+  const rawSamples = Number(options.samples ?? 48);
+  const samples = Math.max(12, Math.round(Number.isFinite(rawSamples) ? rawSamples : 48));
 
   // Convert all profiles to 3D rings and compute centroids
   const rawEntries = profiles.map((prof) => {
@@ -135,14 +168,26 @@ export function createLoftGeometry(profiles, options = {}) {
     rawEntries[0].centroid
   );
   if (loftDir.lengthSq() < 1e-6) {
-    loftDir.set(0, 1, 0);
-  } else {
-    loftDir.normalize();
+    throw new Error('Loft profiles must be separated in 3D space.');
   }
+  loftDir.normalize();
 
-  // Ensure consistent CCW orientation when viewed along loftDir
+  // Ensure consistent CCW orientation across all rings using each profile's plane normal
+  const refNormal = rawEntries[0].plane?.normal
+    ? rawEntries[0].plane.normal.clone().normalize()
+    : computeRingNewellNormal(rawEntries[0].ring, loftDir);
+  if (refNormal.dot(loftDir) < 0) refNormal.negate();
+
   const rings = rawEntries.map((entry) => {
-    const pts2 = projectToLocal2D(entry.ring, loftDir);
+    let orientNormal = entry.plane?.normal
+      ? entry.plane.normal.clone().normalize()
+      : computeRingNewellNormal(entry.ring, loftDir);
+    if (Math.abs(orientNormal.dot(loftDir)) > 0.15) {
+      if (orientNormal.dot(loftDir) < 0) orientNormal.negate();
+    } else if (orientNormal.dot(refNormal) < 0) {
+      orientNormal.negate();
+    }
+    const pts2 = projectToLocal2D(entry.ring, orientNormal);
     if (signedArea2D(pts2) < 0) {
       return entry.ring.slice().reverse();
     }
@@ -175,16 +220,16 @@ export function createLoftGeometry(profiles, options = {}) {
     }
   }
 
-  // Bottom cap (ring 0)
-  const capBottom2D = projectToLocal2D(rings[0], loftDir);
+  // Bottom cap (ring 0) projected onto profile 0's own plane normal
+  const capBottom2D = projectRingForCap(rings[0], rawEntries[0].plane?.normal, loftDir);
   const bottomTris = THREE.ShapeUtils.triangulateShape(capBottom2D, []);
   for (const [a, b, c] of bottomTris) {
     indices.push(a, c, b);
   }
 
-  // Top cap (last ring)
+  // Top cap (last ring) projected onto last profile's own plane normal
   const topBase = (rings.length - 1) * samples;
-  const capTop2D = projectToLocal2D(rings[rings.length - 1], loftDir);
+  const capTop2D = projectRingForCap(rings[rings.length - 1], rawEntries[rawEntries.length - 1].plane?.normal, loftDir);
   const topTris = THREE.ShapeUtils.triangulateShape(capTop2D, []);
   for (const [a, b, c] of topTris) {
     indices.push(topBase + a, topBase + b, topBase + c);

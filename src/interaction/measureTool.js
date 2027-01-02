@@ -148,4 +148,13 @@ export class MeasureTool {
     this.line.visible = false;
     if (this.labelEl) this.labelEl.hidden = true;
   }
+
+  dispose() {
+    this.clear();
+    this.markerA?.geometry?.dispose();
+    this.markerA?.material?.dispose();
+    this.line?.geometry?.dispose();
+    this.line?.material?.dispose();
+    this.scene?.remove(this.group);
+  }
 }

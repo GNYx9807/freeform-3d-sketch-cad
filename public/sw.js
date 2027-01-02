@@ -1,14 +1,13 @@
-const CACHE_NAME = 'sketch3d-cad-v2.6.1';
+const CACHE_NAME = 'sketch3d-cad-v2.6.2';
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 const PRECACHE_ASSETS = /* __PRECACHE_ASSETS__ */ [];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => Promise.allSettled([...APP_SHELL, ...PRECACHE_ASSETS].map((url) => cache.add(url))))
-      .catch(() => {})
+      .then((cache) => Promise.all([...APP_SHELL, ...PRECACHE_ASSETS].map((url) => cache.add(url))))
+      .then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
@@ -44,7 +43,11 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => caches.match(request).then((r) => r || caches.match('./index.html')))
+        .catch(() =>
+          caches.match(request)
+            .then((r) => r || caches.match('./index.html'))
+            .then((r) => r || new Response('Offline', { status: 503, statusText: 'Service Unavailable' }))
+        )
     );
     return;
   }
@@ -60,8 +63,12 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => cached);
-      return cached || networkFetch;
+        .catch(() => cached || new Response('Offline', { status: 503, statusText: 'Service Unavailable' }));
+      if (cached) {
+        event.waitUntil(networkFetch);
+        return cached;
+      }
+      return networkFetch;
     })
   );
 });

@@ -19,12 +19,13 @@ export class LiveDimensionOverlay {
     this.activeSketch = null;
     this.editing = false;
 
+    this._onBadgeClick = (e) => {
+      if (this.editing || !this.activeSketch) return;
+      e.stopPropagation();
+      this.openEditor();
+    };
     if (this.badgeEl) {
-      this.badgeEl.addEventListener('click', (e) => {
-        if (this.editing || !this.activeSketch) return;
-        e.stopPropagation();
-        this.openEditor();
-      });
+      this.badgeEl.addEventListener('click', this._onBadgeClick);
     }
   }
 
@@ -161,9 +162,29 @@ export class LiveDimensionOverlay {
     form.addEventListener('pointerdown', (e) => e.stopPropagation());
     form.addEventListener('click', (e) => e.stopPropagation());
 
+    const isCoarse = Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+    if (isCoarse) {
+      input1.setAttribute('inputmode', 'none');
+      if (input2) input2.setAttribute('inputmode', 'none');
+    }
+    input1.addEventListener('numpadcancel', cancel);
+    if (input2) input2.addEventListener('numpadcancel', cancel);
+
     this.badgeEl.appendChild(form);
     input1.focus();
     input1.select();
+  }
+
+  dispose() {
+    this.hideCursor();
+    this.activeSketch = null;
+    this.editing = false;
+    if (this.badgeEl) {
+      this.badgeEl.hidden = true;
+      if (this._onBadgeClick) {
+        this.badgeEl.removeEventListener('click', this._onBadgeClick);
+      }
+    }
   }
 
   updatePosition() {

@@ -78,27 +78,46 @@ export function buildBinarySTL(items) {
 export function exportGLB(meshes) {
   const group = new THREE.Group();
   group.name = 'Sketch3D_CAD_Export';
+  const tempMaterials = [];
   for (const m of meshes) {
-    const clone = m.clone();
+    // Non-recursive clone excludes helper children like edgeOutline LineSegments
+    const clone = m.clone(false);
     m.updateWorldMatrix(true, false);
     clone.position.copy(m.position);
     clone.quaternion.copy(m.quaternion);
     clone.scale.copy(m.scale);
+    if (clone.material && (clone.material.isShaderMaterial || clone.material.wireframe)) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: clone.material.color ? clone.material.color.clone() : new THREE.Color(0x60a5fa),
+        roughness: 0.45,
+        metalness: 0.1,
+      });
+      tempMaterials.push(mat);
+      clone.material = mat;
+    }
     group.add(clone);
   }
+
+  const cleanup = () => {
+    for (const mat of tempMaterials) mat.dispose();
+  };
 
   const exporter = new GLTFExporter();
   return new Promise((resolve, reject) => {
     exporter.parse(
       group,
       (res) => {
+        cleanup();
         if (res instanceof ArrayBuffer) {
           resolve(res);
         } else {
           reject(new Error('Expected binary ArrayBuffer from GLTFExporter.'));
         }
       },
-      (err) => reject(err),
+      (err) => {
+        cleanup();
+        reject(err);
+      },
       { binary: true }
     );
   });
